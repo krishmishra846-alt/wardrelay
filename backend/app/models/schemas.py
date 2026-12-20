@@ -1,0 +1,328 @@
+from enum import Enum
+from typing import List, Optional
+from pydantic import BaseModel, Field
+
+
+class Role(str, Enum):
+    administrator = "administrator"
+    ward_coordinator = "ward_coordinator"
+    nurse = "nurse"
+    pharmacy = "pharmacy"
+    billing = "billing"
+    clinician = "clinician"
+
+
+class DepartmentName(str, Enum):
+    documents = "Documents"
+    nursing = "Nursing"
+    pharmacy = "Pharmacy"
+    billing = "Billing"
+    coordination = "Coordination"
+    clinician = "Clinician"
+
+
+class CaseStatus(str, Enum):
+    pending = "pending"
+    in_progress = "in_progress"
+    blocked = "blocked"
+    ready_for_human_review = "ready_for_human_review"
+    review_acknowledged = "review_acknowledged"
+
+
+class TaskStatus(str, Enum):
+    todo = "todo"
+    in_progress = "in_progress"
+    done = "done"
+
+
+class TaskPriority(str, Enum):
+    low = "low"
+    normal = "normal"
+    high = "high"
+    urgent = "urgent"
+
+
+class ChecklistItemStatus(str, Enum):
+    not_found = "not_found"
+    needs_confirmation = "needs_confirmation"
+    confirmed = "confirmed"
+    blocked = "blocked"
+
+
+class DocumentType(str, Enum):
+    admission_record = "admission_record"
+    discharge_summary = "discharge_summary"
+    nursing_clearance = "nursing_clearance"
+    pharmacy_clearance = "pharmacy_clearance"
+    billing_clearance = "billing_clearance"
+    other = "other"
+
+
+class SignatureMarker(str, Enum):
+    present = "present"
+    absent = "absent"
+    unclear = "unclear"
+
+
+class DocumentProcessingStatus(str, Enum):
+    not_extracted = "not_extracted"
+    needs_review = "needs_review"
+    reviewed = "reviewed"
+    manual_review_required = "manual_review_required"
+    extraction_failed = "extraction_failed"
+
+
+class ExtractedField(BaseModel):
+    key: str
+    label: str
+    value: Optional[str] = None
+    confidence: float = Field(ge=0.0, le=1.0)
+    page: int = Field(ge=1, default=1)
+    snippet: Optional[str] = None
+    confirmed: bool = False
+    flagged: bool = False
+    corrected_by: Optional[str] = None
+
+
+class AIExtractionPayload(BaseModel):
+    document_type: DocumentType
+    case_reference: Optional[str] = None
+    document_date: Optional[str] = None
+    facility_name: Optional[str] = None
+    signature_marker: SignatureMarker = SignatureMarker.unclear
+    fields: List[ExtractedField] = Field(default_factory=list)
+
+
+class DocumentExtraction(BaseModel):
+    id: str
+    document_id: str
+    case_id: str
+    hospital_id: str
+    document_type: DocumentType
+    case_reference: Optional[str] = None
+    document_date: Optional[str] = None
+    facility_name: Optional[str] = None
+    signature_marker: SignatureMarker = SignatureMarker.unclear
+    fields: List[ExtractedField] = Field(default_factory=list)
+    is_mock: bool = True
+    model_used: str = "demo-deterministic-fixture"
+    human_reviewed: bool = False
+    reviewed_by: Optional[str] = None
+    reviewed_at: Optional[str] = None
+    created_at: str
+    updated_at: str
+
+
+class CaseDocument(BaseModel):
+    id: str
+    hospital_id: str
+    case_id: str
+    filename: str
+    content_type: str
+    size_bytes: int
+    file_hash: str
+    storage_key: str
+    uploaded_by: str
+    uploaded_by_role: Role
+    processing_status: DocumentProcessingStatus = DocumentProcessingStatus.not_extracted
+    detected_type: Optional[DocumentType] = None
+    is_duplicate: bool = False
+    duplicate_of_filename: Optional[str] = None
+    page_count: int = 1
+    extracted_pages: List[dict] = Field(default_factory=list)
+    extraction_id: Optional[str] = None
+    extraction_error: Optional[str] = None
+    created_at: str
+    updated_at: str
+
+
+class ChecklistRule(BaseModel):
+    id: str
+    hospital_id: str
+    title: str
+    description: str
+    requirement_type: str = "document_present"  # document_present | attestation | billing_settlement | packet_check
+    document_type: Optional[DocumentType] = None
+    owner_department: DepartmentName
+    required: bool = True
+    human_confirmation_required: bool = True
+    active: bool = True
+    sort_order: int = 1
+
+
+class CaseChecklistItem(BaseModel):
+    id: str
+    hospital_id: str
+    case_id: str
+    rule_id: str
+    title: str
+    description: str
+    requirement_type: str
+    document_type: Optional[DocumentType] = None
+    owner_department: DepartmentName
+    required: bool = True
+    status: ChecklistItemStatus = ChecklistItemStatus.not_found
+    evidence_document_id: Optional[str] = None
+    evidence_label: Optional[str] = None
+    evidence_page: Optional[int] = None
+    evidence_snippet: Optional[str] = None
+    confirmed_by: Optional[str] = None
+    confirmed_at: Optional[str] = None
+    blocker_reason: Optional[str] = None
+
+
+class TaskItem(BaseModel):
+    id: str
+    hospital_id: str
+    case_id: str
+    case_code: str
+    title: str
+    description: Optional[str] = None
+    department: DepartmentName
+    assigned_to: Optional[str] = None
+    assigned_to_name: Optional[str] = None
+    priority: TaskPriority = TaskPriority.normal
+    status: TaskStatus = TaskStatus.todo
+    due_at: str
+    overdue: bool = False
+    checklist_item_id: Optional[str] = None
+    completion_note: Optional[str] = None
+    completed_by: Optional[str] = None
+    completed_at: Optional[str] = None
+    created_at: str
+    updated_at: str
+
+
+class ReviewEvent(BaseModel):
+    id: str
+    hospital_id: str
+    case_id: str
+    action: str  # acknowledged | returned
+    reason: Optional[str] = None
+    actor_id: str
+    actor_name: str
+    actor_role: Role
+    created_at: str
+
+
+class AuditEvent(BaseModel):
+    id: str
+    hospital_id: str
+    case_id: Optional[str] = None
+    case_code: Optional[str] = None
+    actor_id: str
+    actor_name: str
+    actor_role: str
+    event_type: str
+    summary: str
+    is_mock: bool = False
+    created_at: str
+
+
+class DischargeCase(BaseModel):
+    id: str
+    hospital_id: str
+    case_code: str
+    patient_display_name: str
+    patient_code: str
+    ward: str
+    bed: str
+    admission_reference: str
+    assigned_coordinator: str
+    status: CaseStatus = CaseStatus.pending
+    owner_department: DepartmentName = DepartmentName.coordination
+    created_at: str
+    updated_at: str
+
+
+class TeamMember(BaseModel):
+    id: str
+    hospital_id: str
+    name: str
+    email: str
+    role: Role
+    department: DepartmentName
+
+
+class UserContext(BaseModel):
+    user_id: str
+    name: str
+    email: str
+    role: Role
+    department: DepartmentName
+    hospital_id: str
+    hospital_name: str
+
+
+# Request / Response models
+class CreateCaseRequest(BaseModel):
+    patient_display_name: str = Field(min_length=2, max_length=120)
+    patient_code: str = Field(min_length=3, max_length=40)
+    ward: str = Field(min_length=1, max_length=60)
+    bed: str = Field(min_length=1, max_length=30)
+    admission_reference: str = Field(min_length=3, max_length=60)
+    assigned_coordinator: str = Field(min_length=2, max_length=80)
+
+
+class ExtractionReviewRequest(BaseModel):
+    document_type: Optional[DocumentType] = None
+    case_reference: Optional[str] = None
+    document_date: Optional[str] = None
+    signature_marker: Optional[SignatureMarker] = None
+    fields: List[ExtractedField]
+    action: str = Field(pattern="^(confirm|flag)$")
+
+
+class ConfirmChecklistItemRequest(BaseModel):
+    status: ChecklistItemStatus = ChecklistItemStatus.confirmed
+    note: Optional[str] = None
+
+
+class CreateTaskRequest(BaseModel):
+    case_id: str
+    title: str = Field(min_length=3, max_length=160)
+    description: Optional[str] = None
+    department: DepartmentName
+    assigned_to_name: Optional[str] = None
+    priority: TaskPriority = TaskPriority.normal
+    due_at: Optional[str] = None
+    checklist_item_id: Optional[str] = None
+
+
+class UpdateTaskRequest(BaseModel):
+    status: Optional[TaskStatus] = None
+    priority: Optional[TaskPriority] = None
+    completion_note: Optional[str] = None
+
+
+class AssignTaskRequest(BaseModel):
+    assigned_to: Optional[str] = None
+    assigned_to_name: str = Field(min_length=2, max_length=80)
+
+
+class CreateReviewEventRequest(BaseModel):
+    action: str = Field(pattern="^(acknowledged|returned)$")
+    reason: Optional[str] = None
+
+
+class UpdateChecklistRuleRequest(BaseModel):
+    id: Optional[str] = None
+    title: Optional[str] = None
+    description: Optional[str] = None
+    requirement_type: Optional[str] = None
+    document_type: Optional[DocumentType] = None
+    owner_department: Optional[DepartmentName] = None
+    required: Optional[bool] = None
+    human_confirmation_required: Optional[bool] = None
+    active: Optional[bool] = None
+    sort_order: Optional[int] = None
+
+
+class UpdateMemberRoleRequest(BaseModel):
+    role: Role
+    department: Optional[DepartmentName] = None
+
+
+class AIAssistRequest(BaseModel):
+    case_id: Optional[str] = None
+    prompt: str = Field(min_length=2, max_length=1000)

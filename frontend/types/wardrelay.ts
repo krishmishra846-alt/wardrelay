@@ -1,0 +1,193 @@
+export type Role =
+  | "administrator"
+  | "ward_coordinator"
+  | "nurse"
+  | "pharmacy"
+  | "billing"
+  | "clinician";
+
+export type DepartmentName =
+  | "Documents"
+  | "Nursing"
+  | "Pharmacy"
+  | "Billing"
+  | "Coordination"
+  | "Clinician";
+
+export type CaseStatus =
+  | "pending"
+  | "in_progress"
+  | "blocked"
+  | "ready_for_human_review"
+  | "review_acknowledged";
+
+export type TaskStatus = "todo" | "in_progress" | "done";
+export type TaskPriority = "low" | "normal" | "high" | "urgent";
+export type ChecklistItemStatus = "not_found" | "needs_confirmation" | "confirmed" | "blocked";
+export type DocumentProcessingStatus =
+  | "not_extracted"
+  | "needs_review"
+  | "reviewed"
+  | "manual_review_required"
+  | "extraction_failed";
+
+export interface UserContext {
+  user_id: string;
+  name: string;
+  email: string;
+  role: Role;
+  department: DepartmentName;
+  hospital_id: string;
+  hospital_name: string;
+}
+
+export interface DischargeCase {
+  id: string;
+  hospital_id: string;
+  case_code: string;
+  patient_display_name: string;
+  patient_code: string;
+  ward: string;
+  bed: string;
+  admission_reference: string;
+  assigned_coordinator: string;
+  status: CaseStatus;
+  owner_department: DepartmentName;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExtractedField {
+  key: string;
+  label: string;
+  value: string | null;
+  confidence: number;
+  page: number;
+  snippet: string | null;
+  confirmed: boolean;
+  flagged: boolean;
+  corrected_by?: string | null;
+}
+
+export interface DocumentExtraction {
+  id: string;
+  document_id: string;
+  case_id: string;
+  hospital_id: string;
+  document_type: string;
+  case_reference: string | null;
+  document_date: string | null;
+  facility_name: string | null;
+  signature_marker: "present" | "absent" | "unclear";
+  fields: ExtractedField[];
+  is_mock: boolean;
+  model_used: string;
+  human_reviewed: boolean;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CaseDocument {
+  id: string;
+  hospital_id: string;
+  case_id: string;
+  case_code?: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  file_hash: string;
+  uploaded_by: string;
+  uploaded_by_role: Role;
+  processing_status: DocumentProcessingStatus;
+  detected_type: string | null;
+  is_duplicate: boolean;
+  duplicate_of_filename: string | null;
+  page_count: number;
+  extracted_pages: { page: number; text: string; char_count: number }[];
+  extraction_id: string | null;
+  extraction_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CaseChecklistItem {
+  id: string;
+  hospital_id: string;
+  case_id: string;
+  rule_id: string;
+  title: string;
+  description: string;
+  requirement_type: string;
+  document_type: string | null;
+  owner_department: DepartmentName;
+  required: boolean;
+  status: ChecklistItemStatus;
+  evidence_document_id: string | null;
+  evidence_label: string | null;
+  evidence_page: number | null;
+  evidence_snippet: string | null;
+  confirmed_by: string | null;
+  confirmed_at: string | null;
+  blocker_reason: string | null;
+}
+
+export interface TaskItem {
+  id: string;
+  hospital_id: string;
+  case_id: string;
+  case_code: string;
+  title: string;
+  description?: string | null;
+  department: DepartmentName;
+  assigned_to: string | null;
+  assigned_to_name: string | null;
+  priority: TaskPriority;
+  status: TaskStatus;
+  due_at: string;
+  overdue: boolean;
+  checklist_item_id: string | null;
+  completion_note: string | null;
+  completed_by: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AuditEvent {
+  id: string;
+  hospital_id: string;
+  case_id: string | null;
+  case_code: string | null;
+  actor_id: string;
+  actor_name: string;
+  actor_role: string;
+  event_type: string;
+  summary: string;
+  is_mock: boolean;
+  created_at: string;
+}
+
+export interface ChecklistRule {
+  id: string;
+  hospital_id: string;
+  title: string;
+  description: string;
+  requirement_type: string;
+  document_type: string | null;
+  owner_department: DepartmentName;
+  required: boolean;
+  human_confirmation_required: boolean;
+  active: boolean;
+  sort_order: number;
+}
+
+export interface TeamMember {
+  id: string;
+  hospital_id: string;
+  name: string;
+  email: string;
+  role: Role;
+  department: DepartmentName;
+}

@@ -1,0 +1,354 @@
+"use client";
+
+import React, { useEffect, useState } from "react";
+import Link from "next/link";
+import { useParams, useRouter } from "next/navigation";
+import { AlertTriangle, CheckCircle2, Flag, RefreshCw } from "lucide-react";
+import { useRole } from "@/components/providers/role-provider";
+import {
+  Breadcrumbs,
+  Card,
+  PageHeader,
+  SkeletonBlock,
+  StatusChip,
+} from "@/components/ui/primitives";
+import { apiFetch, getDocumentContentUrl } from "@/lib/api/client";
+import type {
+  CaseDocument,
+  DischargeCase,
+  DocumentExtraction,
+  ExtractedField,
+} from "@/types/wardrelay";
+
+interface DocumentDetailPayload {
+  document: CaseDocument;
+  extraction: DocumentExtraction | null;
+  case: DischargeCase | null;
+}
+
+export default function DocumentReviewPage() {
+  const params = useParams<{ documentId: string }>();
+  const documentId = params.documentId;
+  const router = useRouter();
+  const { role, toast } = useRole();
+
+  const [data, setData] = useState<DocumentDetailPayload | null>(null);
+  const [fields, setFields] = useState<ExtractedField[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [previewMode, setPreviewMode] = useState<"file" | "text">("file");
+
+  const load = () => {
+    apiFetch<DocumentDetailPayload>(`/api/v1/documents/${documentId}`, {}, role)
+      .then((res) => {
+        setData(res);
+        setFields(res.extraction?.fields || []);
+      })
+      .catch((err) => toast(err instanceof Error ? err.message : "Failed to load document", "error"))
+      .finally(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [documentId, role]);
+
+  const handleReExtract = async () => {
+    setSaving(true);
+    try {
+      await apiFetch(`/api/v1/documents/${documentId}/extract`, { method: "POST" }, role);
+      toast("Extraction refreshed. Confirm every field before readiness updates.", "success");
+      load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Extraction failed", "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleReviewSubmit = async (action: "confirm" | "flag") => {
+    if (!data?.extraction) return;
+    setSaving(true);
+    try {
+      const updatedFields = fields.map((f) => ({
+        ...f,
+        confirmed: action === "confirm",
+        flagged: action === "flag",
+      }));
+      await apiFetch(
+        `/api/v1/extractions/${data.extraction.id}/review`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            fields: updatedFields,
+            action,
+          }),
+        },
+        role
+      );
+      toast(
+        action === "confirm"
+          ? "Extracted fields confirmed. Checklist readiness updated."
+          : "Document flagged for human follow-up.",
+        action === "confirm" ? "success" : "info"
+      );
+      load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Failed to save review", "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (loading || !data) {
+    return (
+      <div className="space-y-4">
+        <SkeletonBlock className="h-20" />
+        <SkeletonBlock className="h-96" />
+      </div>
+    );
+  }
+
+  const { document: doc, extraction: ext, case: c } = data;
+
+  return (
+    <div className="space-y-5">
+      <Breadcrumbs
+        items={[
+          { label: "Overview", href: "/app/dashboard" },
+          { label: "Cases", href: "/app/cases" },
+          { label: c?.case_code || doc.case_id, href: `/app/cases/${c?.case_code || doc.case_id}` },
+          { label: doc.filename },
+        ]}
+      />
+
+      <PageHeader
+        title="Review AI extraction"
+        subtitle="Confirm every field before it can satisfy a readiness requirement."
+        actions={
+          <>
+            {c && (
+              <Link
+                href={`/app/cases/${c.case_code}/readiness`}
+                className="rounded-xl border border-[#E3ECE9] bg-white hover:bg-[#F0F8F5] px-4 py-2.5 text-sm font-medium text-[#192F36]"
+              >
+                Open readiness checklist
+              </Link>
+            )}
+            <button
+              type="button"
+              disabled={saving}
+              onClick={handleReExtract}
+              className="inline-flex items-center gap-2 rounded-xl bg-[#147D78] hover:bg-[#0F625F] px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50"
+            >
+              <RefreshCw className="h-4 w-4" />
+              <span>Re-run extraction</span>
+            </button>
+          </>
+        }
+      />
+
+      {ext?.is_mock && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900 flex items-center gap-2">
+          <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" />
+          <span>
+            <strong>Sample AI output / Demo mode:</strong> Simulated deterministic extraction (
+            {ext.model_used}). Configure GEMINI_API_KEY and GEMINI_MODEL on the backend for live
+            Gemini extraction.
+          </span>
+        </div>
+      )}
+
+      {/* Two-pane layout */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        {/* Left: Original PDF / Image Preview */}
+        <Card className="lg:col-span-6 p-4 flex flex-col">
+          <div className="flex items-center justify-between mb-3">
+            <div className="text-xs font-semibold text-[#192F36]">{doc.filename}</div>
+            <div className="inline-flex rounded-lg border border-[#E3ECE9] p-0.5 bg-[#F4F7F6]">
+              <button
+                type="button"
+                onClick={() => setPreviewMode("file")}
+                className={`px-2.5 py-1 text-xs rounded-md font-medium ${
+                  previewMode === "file" ? "bg-white text-[#192F36] shadow-xs" : "text-[#73858A]"
+                }`}
+              >
+                PDF / Image
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewMode("text")}
+                className={`px-2.5 py-1 text-xs rounded-md font-medium ${
+                  previewMode === "text" ? "bg-white text-[#192F36] shadow-xs" : "text-[#73858A]"
+                }`}
+              >
+                Extracted Text ({doc.page_count}p)
+              </button>
+            </div>
+          </div>
+
+          {previewMode === "file" ? (
+            doc.content_type === "application/pdf" ? (
+              <iframe
+                title={doc.filename}
+                src={getDocumentContentUrl(doc.id)}
+                className="w-full h-[540px] rounded-xl border border-[#E3ECE9] bg-[#F4F7F6]"
+              />
+            ) : (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={getDocumentContentUrl(doc.id)}
+                alt={doc.filename}
+                className="w-full max-h-[540px] object-contain rounded-xl border border-[#E3ECE9] bg-[#F4F7F6]"
+              />
+            )
+          ) : (
+            <div className="h-[540px] overflow-y-auto space-y-3 rounded-xl border border-[#E3ECE9] bg-[#F4F7F6] p-4">
+              {doc.extracted_pages.map((p) => (
+                <div key={p.page} className="rounded-xl bg-white border border-[#E3ECE9] p-3">
+                  <div className="text-[11px] font-semibold text-[#147D78] mb-1">
+                    Page {p.page} / {doc.page_count}
+                  </div>
+                  <pre className="whitespace-pre-wrap text-xs text-[#192F36] font-mono">
+                    {p.text || "(No machine-readable text found on this page — manual review required)"}
+                  </pre>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+
+        {/* Right: Extracted Fields & Evidence */}
+        <Card className="lg:col-span-6 p-5 flex flex-col justify-between">
+          <div>
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="text-xs font-semibold tracking-wider text-[#73858A] uppercase">
+                Extracted Fields
+              </h2>
+              {ext ? (
+                <StatusChip
+                  status={ext.human_reviewed ? "reviewed" : "needs_review"}
+                  label={ext.human_reviewed ? "Human reviewed" : "Awaiting confirmation"}
+                />
+              ) : (
+                <StatusChip status="not_extracted" />
+              )}
+            </div>
+
+            {!ext ? (
+              <div className="rounded-xl border border-[#E3ECE9] bg-[#F4F7F6] p-6 text-center space-y-3">
+                <p className="text-sm text-[#192F36] font-medium">
+                  No AI extraction run yet for this document.
+                </p>
+                <p className="text-xs text-[#73858A]">
+                  Run extraction to classify the document and populate administrative metadata with
+                  page/snippet evidence.
+                </p>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={handleReExtract}
+                  className="rounded-xl bg-[#147D78] hover:bg-[#0F625F] px-4 py-2 text-xs font-semibold text-white"
+                >
+                  Run extraction now
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {fields.map((field, idx) => {
+                  const pct = Math.round(field.confidence * 100);
+                  const lowConfidence = field.confidence < 0.7;
+                  return (
+                    <div
+                      key={field.key}
+                      className={`rounded-xl border p-3.5 ${
+                        lowConfidence
+                          ? "border-amber-300 bg-amber-50/50"
+                          : "border-[#E3ECE9] bg-white"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 mb-1.5">
+                        <label
+                          htmlFor={`field-${field.key}`}
+                          className="text-xs font-medium text-[#73858A]"
+                        >
+                          {field.label}
+                        </label>
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                            lowConfidence
+                              ? "bg-amber-100 text-amber-900"
+                              : "bg-[#E7F4F0] text-[#0F625F]"
+                          }`}
+                        >
+                          {pct}% {lowConfidence ? "• Low confidence" : ""}
+                        </span>
+                      </div>
+
+                      <input
+                        id={`field-${field.key}`}
+                        type="text"
+                        value={field.value || ""}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setFields((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, value: val } : item))
+                          );
+                        }}
+                        className="w-full rounded-lg border border-[#E3ECE9] bg-white px-3 py-1.5 text-sm font-medium text-[#192F36] focus:outline-none focus:ring-2 focus:ring-[#147D78]"
+                      />
+
+                      <div className="mt-2 text-[11px] text-[#73858A] flex items-start gap-1.5">
+                        <span className="font-semibold text-[#147D78] shrink-0">
+                          p.{field.page}:
+                        </span>
+                        <span className="italic">
+                          {field.snippet || "No verbatim snippet matched; verify in preview."}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {ext && (
+            <div className="mt-5 pt-4 border-t border-[#E3ECE9] space-y-3">
+              <p className="text-xs text-[#73858A]">
+                Source evidence is shown with page and snippet. Human confirmation is mandatory.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => handleReviewSubmit("confirm")}
+                  className="inline-flex items-center gap-2 rounded-xl bg-[#147D78] hover:bg-[#0F625F] px-4 py-2.5 text-sm font-semibold text-white min-h-[44px] disabled:opacity-50"
+                >
+                  <CheckCircle2 className="h-4 w-4" />
+                  <span>Confirm selected fields</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => handleReviewSubmit("flag")}
+                  className="inline-flex items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 px-4 py-2.5 text-sm font-semibold text-amber-900 min-h-[44px] disabled:opacity-50"
+                >
+                  <Flag className="h-4 w-4" />
+                  <span>Flag for review</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => router.push(`/app/cases/${c?.case_code || doc.case_id}/documents`)}
+                  className="ml-auto rounded-xl border border-[#E3ECE9] px-4 py-2.5 text-sm font-medium text-[#192F36] hover:bg-[#F4F7F6]"
+                >
+                  Back to pack
+                </button>
+              </div>
+            </div>
+          )}
+        </Card>
+      </div>
+    </div>
+  );
+}
