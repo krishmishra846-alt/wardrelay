@@ -1,11 +1,12 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
   Activity,
   AlertTriangle,
+  BarChart3,
   Bell,
   CheckSquare,
   ClipboardCheck,
@@ -14,6 +15,8 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
   Search,
   Send,
   Settings,
@@ -44,15 +47,24 @@ const NAV_GROUPS = [
   {
     label: "INSIGHTS",
     items: [
-      { label: "Audit log", href: "/app/audit", icon: Activity },
-      { label: "Analytics", href: "/app/analytics", icon: Activity },
+      { label: "Audit Log", href: "/app/audit", icon: Activity },
+      { label: "Analytics", href: "/app/analytics", icon: BarChart3 },
     ],
   },
   {
-    label: "ADMIN",
+    label: "ADMINISTRATION",
     items: [{ label: "Settings", href: "/app/settings", icon: Settings }],
   },
 ];
+
+interface NotificationSummary {
+  needs_attention: {
+    overdue_tasks: number;
+    documents_needing_review: number;
+    overdue_items?: { id: string; title: string; case_code: string; department: string }[];
+    review_docs?: { id: string; filename: string; case_id: string }[];
+  };
+}
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -68,8 +80,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     setCopilotCaseCode,
   } = useRole();
 
+  const [collapsed, setCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifData, setNotifData] = useState<NotificationSummary["needs_attention"] | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [copilotPrompt, setCopilotPrompt] = useState("");
   const [copilotLoading, setCopilotLoading] = useState(false);
@@ -82,6 +97,25 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       isMock: true,
     },
   ]);
+
+  useEffect(() => {
+    apiFetch<NotificationSummary>("/api/v1/dashboard/summary?range_days=today", {}, role)
+      .then((res) => setNotifData(res.needs_attention))
+      .catch(() => {});
+  }, [role, pathname]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setCopilotOpen(false);
+        setNotifOpen(false);
+        setProfileMenuOpen(false);
+        setMobileNavOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [setCopilotOpen]);
 
   const handleGlobalSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -128,103 +162,151 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const SidebarContent = (
-    <div className="flex h-full flex-col justify-between bg-white border-r border-[#E3ECE9] w-64">
-      <div>
-        {/* Brand */}
-        <div className="flex items-center gap-2.5 px-5 py-4 border-b border-[#E3ECE9]">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#147D78] text-white font-bold text-base">
-            W
-          </div>
-          <div>
-            <div className="text-sm font-semibold text-[#192F36] leading-tight">WardRelay</div>
-            <div className="text-[11px] font-medium tracking-wider text-[#73858A]">HOSPITAL OPS</div>
-          </div>
-        </div>
+  const totalNotifs =
+    (notifData?.overdue_tasks || 0) + (notifData?.documents_needing_review || 0);
 
-        {/* Workspace selector */}
-        <div className="px-4 py-3">
-          <div className="rounded-xl border border-[#E3ECE9] bg-[#F4F7F6] px-3 py-2.5 flex items-center gap-2.5">
-            <span className="h-2.5 w-2.5 rounded-full bg-[#147D78] shrink-0" />
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-[#192F36] truncate">
-                {user.hospital_name}
+  const renderSidebar = (isMobile = false) => {
+    const isCompact = !isMobile && collapsed;
+    return (
+      <div
+        className={`flex h-full flex-col justify-between bg-white border-r border-[#E3ECE9] transition-all duration-200 ${
+          isCompact ? "w-[72px]" : "w-64"
+        }`}
+      >
+        <div>
+          {/* Brand */}
+          <div className="flex items-center justify-between px-4 py-4 border-b border-[#E3ECE9]">
+            <Link href="/app/dashboard" className="flex items-center gap-2.5 min-w-0">
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#147D78] text-white font-bold text-base shrink-0">
+                W
               </div>
-              <div className="text-[11px] text-[#73858A]">Demo workspace</div>
+              {!isCompact && (
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-[#192F36] leading-tight truncate">
+                    WardRelay
+                  </div>
+                  <div className="text-[11px] font-medium tracking-wider text-[#718389]">
+                    HOSPITAL OPS
+                  </div>
+                </div>
+              )}
+            </Link>
+            {!isMobile && (
+              <button
+                type="button"
+                onClick={() => setCollapsed((v) => !v)}
+                aria-label={isCompact ? "Expand sidebar" : "Collapse sidebar"}
+                title={isCompact ? "Expand sidebar" : "Collapse sidebar"}
+                className="rounded-lg p-1.5 text-[#718389] hover:bg-[#F0F8F5] hover:text-[#192F36] transition-colors"
+              >
+                {isCompact ? (
+                  <PanelLeftOpen className="h-4 w-4" />
+                ) : (
+                  <PanelLeftClose className="h-4 w-4" />
+                )}
+              </button>
+            )}
+          </div>
+
+          {/* Workspace selector */}
+          {!isCompact && (
+            <div className="px-4 py-3">
+              <div className="rounded-xl border border-[#E3ECE9] bg-[#F4F7F6] px-3 py-2.5 flex items-center gap-2.5">
+                <span className="h-2.5 w-2.5 rounded-full bg-[#147D78] shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-[#192F36] truncate">
+                    {user.hospital_name}
+                  </div>
+                  <div className="text-[11px] text-[#718389]">Demo workspace</div>
+                </div>
+              </div>
             </div>
-          </div>
-        </div>
+          )}
 
-        {/* Navigation groups */}
-        <nav aria-label="Primary navigation" className="px-3 space-y-5 mt-1">
-          {NAV_GROUPS.map((group) => (
-            <div key={group.label}>
-              <div className="px-3 mb-1.5 text-[11px] font-semibold tracking-wider text-[#73858A]">
-                {group.label}
-              </div>
-              <ul className="space-y-0.5">
-                {group.items.map((item) => {
-                  const Icon = item.icon;
-                  const active =
-                    pathname === item.href ||
-                    (item.href !== "/app/dashboard" && pathname.startsWith(item.href));
-                  return (
-                    <li key={item.href}>
-                      <Link
-                        href={item.href}
-                        onClick={() => setMobileNavOpen(false)}
-                        className={`flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors min-h-[40px] ${
-                          active
-                            ? "bg-[#E7F4F0] text-[#0F625F]"
-                            : "text-[#192F36]/80 hover:bg-[#F0F8F5] hover:text-[#192F36]"
-                        }`}
-                      >
-                        <Icon
-                          className={`h-4 w-4 shrink-0 ${
-                            active ? "text-[#147D78]" : "text-[#73858A]"
+          {/* Navigation groups */}
+          <nav aria-label="Primary navigation" className="px-3 space-y-5 mt-2">
+            {NAV_GROUPS.map((group) => (
+              <div key={group.label}>
+                {!isCompact && (
+                  <div className="px-3 mb-1.5 text-[11px] font-semibold tracking-wider text-[#718389]">
+                    {group.label}
+                  </div>
+                )}
+                <ul className="space-y-0.5">
+                  {group.items.map((item) => {
+                    const Icon = item.icon;
+                    const active =
+                      pathname === item.href ||
+                      (item.href !== "/app/dashboard" && pathname.startsWith(item.href));
+                    return (
+                      <li key={item.href}>
+                        <Link
+                          href={item.href}
+                          title={isCompact ? item.label : undefined}
+                          onClick={() => setMobileNavOpen(false)}
+                          className={`flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition-all duration-150 min-h-[40px] ${
+                            isCompact ? "justify-center px-2" : ""
+                          } ${
+                            active
+                              ? "bg-[#E7F4F0] text-[#105F5B] shadow-[inset_3px_0_0_#147D78]"
+                              : "text-[#192F36]/80 hover:bg-[#F0F8F5] hover:text-[#192F36]"
                           }`}
-                        />
-                        <span>{item.label}</span>
-                      </Link>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          ))}
-        </nav>
-      </div>
+                        >
+                          <Icon
+                            className={`h-4 w-4 shrink-0 ${
+                              active ? "text-[#147D78]" : "text-[#718389]"
+                            }`}
+                          />
+                          {!isCompact && <span>{item.label}</span>}
+                        </Link>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ))}
+          </nav>
+        </div>
 
-      {/* Signed-in profile */}
-      <div className="border-t border-[#E3ECE9] p-3">
-        <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2">
-          <div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#E7F4F0] text-xs font-semibold text-[#0F625F] shrink-0">
-            {user.name.slice(0, 1)}
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className="text-xs font-semibold text-[#192F36] truncate">{user.name}</div>
-            <div className="text-[11px] text-[#73858A] truncate">
-              {ROLE_META[role]?.label || role}
+        {/* Signed-in profile */}
+        <div className="border-t border-[#E3ECE9] p-3">
+          <Link
+            href="/app/settings"
+            title={isCompact ? `${user.name} (${ROLE_META[role]?.label})` : undefined}
+            className={`flex items-center gap-2.5 rounded-xl px-2 py-2 hover:bg-[#F4F7F6] transition-colors ${
+              isCompact ? "justify-center" : ""
+            }`}
+          >
+            <div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#E7F4F0] text-xs font-semibold text-[#105F5B] shrink-0">
+              {user.name.slice(0, 1)}
             </div>
-          </div>
+            {!isCompact && (
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-semibold text-[#192F36] truncate">{user.name}</div>
+                <div className="text-[11px] text-[#718389] truncate">
+                  {ROLE_META[role]?.label || role}
+                </div>
+              </div>
+            )}
+          </Link>
         </div>
       </div>
-    </div>
-  );
+    );
+  };
 
   return (
     <div className="min-h-screen flex bg-[#F4F7F6] text-[#192F36]">
-      {/* Desktop persistent sidebar */}
-      <aside className="hidden lg:block shrink-0">{SidebarContent}</aside>
+      {/* Desktop persistent collapsible sidebar */}
+      <aside className="hidden lg:block shrink-0 sticky top-0 h-screen">{renderSidebar(false)}</aside>
 
       {/* Mobile slide-over drawer */}
       {mobileNavOpen && (
         <div className="fixed inset-0 z-50 flex lg:hidden">
           <div
-            className="fixed inset-0 bg-black/30"
+            className="fixed inset-0 bg-black/30 backdrop-blur-[1px]"
             onClick={() => setMobileNavOpen(false)}
           />
-          <div className="relative z-10 h-full">{SidebarContent}</div>
+          <div className="relative z-10 h-full">{renderSidebar(true)}</div>
         </div>
       )}
 
@@ -243,13 +325,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <Menu className="h-5 w-5" />
               </button>
               <form onSubmit={handleGlobalSearch} className="relative flex-1">
-                <Search className="h-4 w-4 text-[#73858A] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <Search className="h-4 w-4 text-[#718389] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="search"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search cases, patient code, tasks..."
-                  className="w-full rounded-xl border border-[#E3ECE9] bg-[#F4F7F6] pl-9 pr-3 py-2 text-sm text-[#192F36] placeholder:text-[#73858A] focus:outline-none focus:ring-2 focus:ring-[#147D78]"
+                  className="w-full rounded-xl border border-[#E3ECE9] bg-[#F4F7F6] pl-9 pr-3 py-2 text-sm text-[#192F36] placeholder:text-[#718389] focus:outline-none focus:ring-2 focus:ring-[#147D78] transition-shadow"
                 />
               </form>
             </div>
@@ -258,27 +340,93 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <button
                 type="button"
                 onClick={() => setCopilotOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-full bg-[#E7F4F0] hover:bg-[#d5ece5] px-3.5 py-2 text-xs font-semibold text-[#0F625F] transition-colors min-h-[40px]"
+                className="inline-flex items-center gap-1.5 rounded-full bg-[#E7F4F0] hover:bg-[#d5ece5] px-3.5 py-2 text-xs font-semibold text-[#105F5B] transition-colors min-h-[40px]"
               >
                 <Sparkles className="h-3.5 w-3.5 text-[#147D78]" />
                 <span>AI Copilot</span>
               </button>
 
-              <Link
-                href="/app/tasks"
-                aria-label="Notifications and overdue tasks"
-                className="relative flex h-10 w-10 items-center justify-center rounded-full border border-[#E3ECE9] bg-white text-[#192F36] hover:bg-[#F0F8F5]"
-              >
-                <Bell className="h-4 w-4" />
-                <span className="absolute top-2 right-2 h-2 w-2 rounded-full bg-amber-500" />
-              </Link>
+              {/* Notifications popover */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNotifOpen((v) => !v);
+                    setProfileMenuOpen(false);
+                  }}
+                  aria-label="Notifications"
+                  className="relative flex h-10 w-10 items-center justify-center rounded-full border border-[#E3ECE9] bg-white text-[#192F36] hover:bg-[#F0F8F5] transition-colors"
+                >
+                  <Bell className="h-4 w-4" />
+                  {totalNotifs > 0 && (
+                    <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-bold text-white">
+                      {totalNotifs}
+                    </span>
+                  )}
+                </button>
+
+                {notifOpen && (
+                  <div className="absolute right-0 mt-2 w-80 rounded-2xl border border-[#E3ECE9] bg-white p-3 shadow-lg z-40">
+                    <div className="flex items-center justify-between pb-2 border-b border-[#E3ECE9]">
+                      <span className="text-xs font-semibold text-[#192F36]">
+                        Attention Queue ({totalNotifs})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setNotifOpen(false)}
+                        className="text-[#718389] hover:text-[#192F36]"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <div className="mt-2 space-y-1.5 max-h-72 overflow-y-auto">
+                      {notifData?.overdue_items?.map((t) => (
+                        <Link
+                          key={t.id}
+                          href="/app/tasks"
+                          onClick={() => setNotifOpen(false)}
+                          className="block rounded-xl p-2.5 hover:bg-[#F0F8F5] transition-colors"
+                        >
+                          <div className="text-xs font-semibold text-red-800">{t.title}</div>
+                          <div className="text-[11px] text-[#718389]">
+                            {t.case_code} • {t.department} • Overdue
+                          </div>
+                        </Link>
+                      ))}
+                      {notifData?.review_docs?.map((d) => (
+                        <Link
+                          key={d.id}
+                          href={`/app/documents/${d.id}/review`}
+                          onClick={() => setNotifOpen(false)}
+                          className="block rounded-xl p-2.5 hover:bg-[#F0F8F5] transition-colors"
+                        >
+                          <div className="text-xs font-semibold text-amber-800">
+                            Review extraction: {d.filename}
+                          </div>
+                          <div className="text-[11px] text-[#718389]">
+                            Requires human confirmation
+                          </div>
+                        </Link>
+                      ))}
+                      {totalNotifs === 0 && (
+                        <div className="py-4 text-center text-xs text-[#718389]">
+                          All caught up — no overdue tasks or unreviewed documents.
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
 
               {/* Role & Profile menu */}
               <div className="relative">
                 <button
                   type="button"
-                  onClick={() => setProfileMenuOpen((v) => !v)}
-                  className="flex items-center gap-2 rounded-full border border-[#E3ECE9] bg-white px-2.5 py-1.5 text-xs font-medium text-[#192F36] hover:bg-[#F0F8F5] min-h-[40px]"
+                  onClick={() => {
+                    setProfileMenuOpen((v) => !v);
+                    setNotifOpen(false);
+                  }}
+                  className="flex items-center gap-2 rounded-full border border-[#E3ECE9] bg-white px-2.5 py-1.5 text-xs font-medium text-[#192F36] hover:bg-[#F0F8F5] min-h-[40px] transition-colors"
                 >
                   <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#147D78] text-white text-[11px] font-semibold">
                     {user.name.slice(0, 1)}
@@ -290,9 +438,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   <div className="absolute right-0 mt-2 w-60 rounded-2xl border border-[#E3ECE9] bg-white p-2 shadow-lg z-40">
                     <div className="px-3 py-2 border-b border-[#E3ECE9]">
                       <div className="text-xs font-semibold text-[#192F36]">{user.name}</div>
-                      <div className="text-[11px] text-[#73858A]">{user.email}</div>
+                      <div className="text-[11px] text-[#718389]">{user.email}</div>
                     </div>
-                    <div className="px-3 py-1.5 text-[11px] font-semibold text-[#73858A]">
+                    <div className="px-3 py-1.5 text-[11px] font-semibold text-[#718389]">
                       Switch demo role
                     </div>
                     {(Object.keys(ROLE_META) as Role[]).map((r) => (
@@ -304,14 +452,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                           setProfileMenuOpen(false);
                           toast(`Switched demo role to ${ROLE_META[r].label}`, "info");
                         }}
-                        className={`w-full text-left rounded-xl px-3 py-2 text-xs flex items-center justify-between ${
+                        className={`w-full text-left rounded-xl px-3 py-2 text-xs flex items-center justify-between transition-colors ${
                           role === r
-                            ? "bg-[#E7F4F0] font-semibold text-[#0F625F]"
+                            ? "bg-[#E7F4F0] font-semibold text-[#105F5B]"
                             : "text-[#192F36] hover:bg-[#F4F7F6]"
                         }`}
                       >
                         <span>{ROLE_META[r].label}</span>
-                        <span className="text-[11px] text-[#73858A]">
+                        <span className="text-[11px] text-[#718389]">
                           {ROLE_META[r].department}
                         </span>
                       </button>
@@ -352,7 +500,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
 
         {/* Page body */}
-        <main className="flex-1 p-4 sm:p-6 max-w-[1400px] w-full mx-auto">{children}</main>
+        <main key={pathname} className="flex-1 p-4 sm:p-6 max-w-[1400px] w-full mx-auto animate-page-enter">
+          {children}
+        </main>
       </div>
 
       {/* Mobile bottom navigation */}
@@ -373,7 +523,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               key={item.href}
               href={item.href}
               className={`flex flex-col items-center justify-center min-h-[44px] min-w-[60px] rounded-xl px-2 text-[11px] font-medium ${
-                active ? "text-[#147D78]" : "text-[#73858A]"
+                active ? "text-[#147D78]" : "text-[#718389]"
               }`}
             >
               <Icon className="h-4 w-4 mb-0.5" />
@@ -387,19 +537,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       {copilotOpen && (
         <div className="fixed inset-0 z-50 flex justify-end">
           <div
-            className="fixed inset-0 bg-black/25"
+            className="fixed inset-0 bg-black/25 backdrop-blur-[1px]"
             onClick={() => setCopilotOpen(false)}
           />
           <aside
             aria-label="AI Copilot"
-            className="relative z-10 w-full max-w-md bg-white h-full border-l border-[#E3ECE9] flex flex-col shadow-xl"
+            className="relative z-10 w-full max-w-md bg-white h-full border-l border-[#E3ECE9] flex flex-col shadow-xl animate-drawer-in"
           >
             <div className="flex items-center justify-between px-5 py-4 border-b border-[#E3ECE9]">
               <div className="flex items-center gap-2">
                 <Sparkles className="h-4 w-4 text-[#147D78]" />
                 <div>
                   <h2 className="text-sm font-semibold text-[#192F36]">WardRelay AI Copilot</h2>
-                  <p className="text-[11px] text-[#73858A]">
+                  <p className="text-[11px] text-[#718389]">
                     Administrative blockers & evidence only
                   </p>
                 </div>
@@ -407,7 +557,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <button
                 type="button"
                 onClick={() => setCopilotOpen(false)}
-                className="p-2 rounded-xl hover:bg-[#F4F7F6] text-[#73858A]"
+                className="p-2 rounded-xl hover:bg-[#F4F7F6] text-[#718389]"
                 aria-label="Close AI Copilot"
               >
                 <X className="h-4 w-4" />
@@ -415,7 +565,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </div>
 
             <div className="px-5 py-3 border-b border-[#E3ECE9] bg-[#F4F7F6] flex items-center justify-between gap-2">
-              <label htmlFor="copilot-case-select" className="text-xs font-medium text-[#73858A]">
+              <label htmlFor="copilot-case-select" className="text-xs font-medium text-[#718389]">
                 Case context:
               </label>
               <select
@@ -455,7 +605,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 </div>
               ))}
               {copilotLoading && (
-                <div className="text-xs text-[#73858A] italic">Checking administrative state...</div>
+                <div className="text-xs text-[#718389] italic">Checking administrative state...</div>
               )}
             </div>
 
@@ -470,7 +620,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     key={q}
                     type="button"
                     onClick={() => handleAskCopilot(q)}
-                    className="rounded-full border border-[#E3ECE9] bg-[#F0F8F5] px-2.5 py-1 text-[11px] font-medium text-[#0F625F] hover:bg-[#E7F4F0]"
+                    className="rounded-full border border-[#E3ECE9] bg-[#F0F8F5] px-2.5 py-1 text-[11px] font-medium text-[#105F5B] hover:bg-[#E7F4F0]"
                   >
                     {q}
                   </button>
@@ -493,7 +643,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <button
                   type="submit"
                   disabled={copilotLoading}
-                  className="rounded-xl bg-[#147D78] hover:bg-[#0F625F] px-3.5 py-2 text-white disabled:opacity-50"
+                  className="rounded-xl bg-[#147D78] hover:bg-[#105F5B] px-3.5 py-2 text-white disabled:opacity-50"
                   aria-label="Send message"
                 >
                   <Send className="h-4 w-4" />

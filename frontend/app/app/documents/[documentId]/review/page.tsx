@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { AlertTriangle, CheckCircle2, Flag, RefreshCw } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Flag, RefreshCw, ZoomIn, ZoomOut } from "lucide-react";
 import { useRole } from "@/components/providers/role-provider";
 import {
   Breadcrumbs,
@@ -37,6 +37,7 @@ export default function DocumentReviewPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [previewMode, setPreviewMode] = useState<"file" | "text">("file");
+  const [zoom, setZoom] = useState(100);
 
   const load = () => {
     apiFetch<DocumentDetailPayload>(`/api/v1/documents/${documentId}`, {}, role)
@@ -163,45 +164,70 @@ export default function DocumentReviewPage() {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         {/* Left: Original PDF / Image Preview */}
         <Card className="lg:col-span-6 p-4 flex flex-col">
-          <div className="flex items-center justify-between mb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div className="text-xs font-semibold text-[#192F36]">{doc.filename}</div>
-            <div className="inline-flex rounded-lg border border-[#E3ECE9] p-0.5 bg-[#F4F7F6]">
-              <button
-                type="button"
-                onClick={() => setPreviewMode("file")}
-                className={`px-2.5 py-1 text-xs rounded-md font-medium ${
-                  previewMode === "file" ? "bg-white text-[#192F36] shadow-xs" : "text-[#73858A]"
-                }`}
-              >
-                PDF / Image
-              </button>
-              <button
-                type="button"
-                onClick={() => setPreviewMode("text")}
-                className={`px-2.5 py-1 text-xs rounded-md font-medium ${
-                  previewMode === "text" ? "bg-white text-[#192F36] shadow-xs" : "text-[#73858A]"
-                }`}
-              >
-                Extracted Text ({doc.page_count}p)
-              </button>
+            <div className="flex items-center gap-2">
+              <div className="inline-flex items-center gap-1 rounded-lg border border-[#E3ECE9] bg-[#F4F7F6] px-1.5 py-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setZoom((z) => Math.max(75, z - 25))}
+                  aria-label="Zoom out"
+                  className="p-1 text-[#718389] hover:text-[#192F36]"
+                >
+                  <ZoomOut className="h-3.5 w-3.5" />
+                </button>
+                <span className="min-w-[38px] text-center font-medium text-[#192F36]">{zoom}%</span>
+                <button
+                  type="button"
+                  onClick={() => setZoom((z) => Math.min(150, z + 25))}
+                  aria-label="Zoom in"
+                  className="p-1 text-[#718389] hover:text-[#192F36]"
+                >
+                  <ZoomIn className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div className="inline-flex rounded-lg border border-[#E3ECE9] p-0.5 bg-[#F4F7F6]">
+                <button
+                  type="button"
+                  onClick={() => setPreviewMode("file")}
+                  className={`px-2.5 py-1 text-xs rounded-md font-medium ${
+                    previewMode === "file" ? "bg-white text-[#192F36] shadow-xs" : "text-[#73858A]"
+                  }`}
+                >
+                  PDF / Image
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewMode("text")}
+                  className={`px-2.5 py-1 text-xs rounded-md font-medium ${
+                    previewMode === "text" ? "bg-white text-[#192F36] shadow-xs" : "text-[#73858A]"
+                  }`}
+                >
+                  Extracted Text ({doc.page_count}p)
+                </button>
+              </div>
             </div>
           </div>
 
           {previewMode === "file" ? (
-            doc.content_type === "application/pdf" ? (
-              <iframe
-                title={doc.filename}
-                src={getDocumentContentUrl(doc.id)}
-                className="w-full h-[540px] rounded-xl border border-[#E3ECE9] bg-[#F4F7F6]"
-              />
-            ) : (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img
-                src={getDocumentContentUrl(doc.id)}
-                alt={doc.filename}
-                className="w-full max-h-[540px] object-contain rounded-xl border border-[#E3ECE9] bg-[#F4F7F6]"
-              />
-            )
+            <div className="h-[540px] overflow-auto rounded-xl border border-[#E3ECE9] bg-[#F4F7F6]">
+              {doc.content_type === "application/pdf" ? (
+                <iframe
+                  title={doc.filename}
+                  src={getDocumentContentUrl(doc.id)}
+                  style={{ width: `${zoom}%`, height: `${zoom}%`, minHeight: "536px" }}
+                  className="border-0 bg-white"
+                />
+              ) : (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={getDocumentContentUrl(doc.id)}
+                  alt={doc.filename}
+                  style={{ width: `${zoom}%` }}
+                  className="object-contain mx-auto"
+                />
+              )}
+            </div>
           ) : (
             <div className="h-[540px] overflow-y-auto space-y-3 rounded-xl border border-[#E3ECE9] bg-[#F4F7F6] p-4">
               {doc.extracted_pages.map((p) => (

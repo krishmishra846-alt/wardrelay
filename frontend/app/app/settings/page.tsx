@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { RotateCcw } from "lucide-react";
+import { ArrowDown, ArrowUp, RotateCcw } from "lucide-react";
 import { ROLE_META, useRole } from "@/components/providers/role-provider";
 import {
   Breadcrumbs,
@@ -97,6 +97,31 @@ export default function SettingsPage() {
     }
   };
 
+  const handleReorderRule = async (index: number, direction: -1 | 1) => {
+    const targetIdx = index + direction;
+    if (targetIdx < 0 || targetIdx >= rules.length) return;
+    const current = rules[index];
+    const swapWith = rules[targetIdx];
+    try {
+      await Promise.all([
+        apiFetch(
+          "/api/v1/settings/checklist-rules",
+          { method: "PATCH", body: JSON.stringify({ id: current.id, sort_order: swapWith.sort_order }) },
+          role
+        ),
+        apiFetch(
+          "/api/v1/settings/checklist-rules",
+          { method: "PATCH", body: JSON.stringify({ id: swapWith.id, sort_order: current.sort_order }) },
+          role
+        ),
+      ]);
+      toast("Checklist rule order updated.", "success");
+      load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Permission denied", "error");
+    }
+  };
+
   const handleRoleChange = async (memberId: string, nextRole: Role) => {
     try {
       await apiFetch(
@@ -171,7 +196,7 @@ export default function SettingsPage() {
               audited.
             </p>
             <div className="divide-y divide-[#E3ECE9]">
-              {rules.map((r) => (
+              {rules.map((r, idx) => (
                 <div key={r.id} className="py-3 flex items-center justify-between gap-3">
                   <div>
                     <div className="text-sm font-semibold text-[#192F36]">{r.title}</div>
@@ -179,7 +204,25 @@ export default function SettingsPage() {
                       {r.owner_department} | {r.required ? "Required" : "Optional"}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={idx === 0}
+                      onClick={() => handleReorderRule(idx, -1)}
+                      aria-label={`Move ${r.title} up`}
+                      className="rounded-lg border border-[#E3ECE9] p-1.5 text-[#73858A] hover:bg-[#F4F7F6] disabled:opacity-30"
+                    >
+                      <ArrowUp className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === rules.length - 1}
+                      onClick={() => handleReorderRule(idx, 1)}
+                      aria-label={`Move ${r.title} down`}
+                      className="rounded-lg border border-[#E3ECE9] p-1.5 text-[#73858A] hover:bg-[#F4F7F6] disabled:opacity-30"
+                    >
+                      <ArrowDown className="h-3.5 w-3.5" />
+                    </button>
                     <StatusChip
                       status={r.active ? "active" : "pending"}
                       label={r.active ? "ACTIVE" : "INACTIVE"}

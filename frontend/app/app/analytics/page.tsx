@@ -27,15 +27,26 @@ interface AnalyticsPayload {
 
 export default function AnalyticsPage() {
   const { role } = useRole();
+  const [range, setRange] = useState<"today" | "7d" | "30d">("7d");
   const [data, setData] = useState<AnalyticsPayload | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    apiFetch<AnalyticsPayload>("/api/v1/analytics/summary", {}, role)
-      .then((res) => setData(res))
-      .catch(() => setData(null))
-      .finally(() => setLoading(false));
-  }, [role]);
+    let active = true;
+    apiFetch<AnalyticsPayload>(`/api/v1/analytics/summary?range_days=${range}`, {}, role)
+      .then((res) => {
+        if (active) setData(res);
+      })
+      .catch(() => {
+        if (active) setData(null);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [range, role]);
 
   const handleExportCsv = () => {
     if (!data) return;
@@ -66,15 +77,37 @@ export default function AnalyticsPage() {
         title="Operations analytics"
         subtitle="Track workflow throughput and bottlenecks. All demo metrics are synthetic."
         actions={
-          <button
-            type="button"
-            onClick={handleExportCsv}
-            disabled={!data}
-            className="inline-flex items-center gap-2 rounded-xl border border-[#E3ECE9] bg-white hover:bg-[#F0F8F5] px-4 py-2.5 text-sm font-medium text-[#192F36]"
-          >
-            <Download className="h-4 w-4 text-[#147D78]" />
-            <span>Export CSV</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-1 rounded-full bg-white border border-[#E3ECE9] p-1">
+              {(
+                [
+                  { id: "today", label: "Today" },
+                  { id: "7d", label: "7 days" },
+                  { id: "30d", label: "30 days" },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setRange(tab.id)}
+                  className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                    range === tab.id ? "bg-[#192F36] text-white" : "text-[#73858A]"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={handleExportCsv}
+              disabled={!data}
+              className="inline-flex items-center gap-2 rounded-xl border border-[#E3ECE9] bg-white hover:bg-[#F0F8F5] px-4 py-2.5 text-sm font-medium text-[#192F36]"
+            >
+              <Download className="h-4 w-4 text-[#147D78]" />
+              <span>Export CSV</span>
+            </button>
+          </div>
         }
       />
 

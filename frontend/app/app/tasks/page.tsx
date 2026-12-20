@@ -26,6 +26,7 @@ const DEPT_FILTERS = [
 export default function TasksPage() {
   const { role, toast } = useRole();
   const [filter, setFilter] = useState("all");
+  const [viewMode, setViewMode] = useState<"board" | "table">("board");
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [showCreate, setShowCreate] = useState(false);
@@ -184,26 +185,107 @@ export default function TasksPage() {
         </Card>
       )}
 
-      {/* Department filters */}
-      <div className="flex flex-wrap gap-1.5">
-        {DEPT_FILTERS.map((f) => (
+      {/* Department filters + View toggle */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap gap-1.5">
+          {DEPT_FILTERS.map((f) => (
+            <button
+              key={f.value}
+              type="button"
+              onClick={() => setFilter(f.value)}
+              className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors min-h-[36px] ${
+                filter === f.value
+                  ? "bg-[#192F36] text-white"
+                  : "bg-white border border-[#E3ECE9] text-[#73858A] hover:text-[#192F36]"
+              }`}
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="inline-flex rounded-xl border border-[#E3ECE9] bg-white p-0.5 text-xs">
           <button
-            key={f.value}
             type="button"
-            onClick={() => setFilter(f.value)}
-            className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors min-h-[36px] ${
-              filter === f.value
-                ? "bg-[#192F36] text-white"
-                : "bg-white border border-[#E3ECE9] text-[#73858A] hover:text-[#192F36]"
+            onClick={() => setViewMode("board")}
+            className={`rounded-lg px-3 py-1.5 font-medium ${
+              viewMode === "board" ? "bg-[#192F36] text-white" : "text-[#73858A]"
             }`}
           >
-            {f.label}
+            Board
           </button>
-        ))}
+          <button
+            type="button"
+            onClick={() => setViewMode("table")}
+            className={`rounded-lg px-3 py-1.5 font-medium ${
+              viewMode === "table" ? "bg-[#192F36] text-white" : "text-[#73858A]"
+            }`}
+          >
+            Table
+          </button>
+        </div>
       </div>
 
       {loading ? (
         <SkeletonBlock className="h-80" />
+      ) : viewMode === "table" ? (
+        <Card className="overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="bg-[#F4F7F6] border-b border-[#E3ECE9] text-[11px] font-semibold uppercase tracking-wider text-[#73858A]">
+                <tr>
+                  <th className="py-3 px-5">Task</th>
+                  <th className="py-3 px-4">Case</th>
+                  <th className="py-3 px-4">Department</th>
+                  <th className="py-3 px-4">Owner</th>
+                  <th className="py-3 px-4">Priority</th>
+                  <th className="py-3 px-4">Status</th>
+                  <th className="py-3 px-4 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E3ECE9]">
+                {tasks.map((t) => (
+                  <tr key={t.id} className="hover:bg-[#F0F8F5]/50">
+                    <td className="py-3 px-5 font-medium text-[#192F36]">{t.title}</td>
+                    <td className="py-3 px-4">
+                      <Link href={`/app/cases/${t.case_code}`} className="font-semibold text-[#147D78]">
+                        {t.case_code}
+                      </Link>
+                    </td>
+                    <td className="py-3 px-4 text-[#73858A]">{t.department}</td>
+                    <td className="py-3 px-4 text-[#73858A]">{t.assigned_to_name || "Unassigned"}</td>
+                    <td className="py-3 px-4">
+                      <StatusChip status={t.overdue && t.status !== "done" ? "overdue" : t.priority} />
+                    </td>
+                    <td className="py-3 px-4">
+                      <StatusChip status={t.status} />
+                    </td>
+                    <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
+                      {t.status === "todo" && (
+                        <button
+                          type="button"
+                          onClick={() => handleStatusChange(t, "in_progress")}
+                          className="rounded-lg border border-[#E3ECE9] px-2.5 py-1 text-xs font-medium hover:bg-[#F0F8F5]"
+                        >
+                          Start
+                        </button>
+                      )}
+                      {t.status !== "done" && (
+                        <button
+                          type="button"
+                          onClick={() => handleStatusChange(t, "done")}
+                          className="rounded-lg bg-[#147D78] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#0F625F]"
+                        >
+                          Done
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
           {columns.map((col) => {

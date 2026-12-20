@@ -92,64 +92,124 @@ def get_dashboard_summary(
     tasks = store.db.tasks
     docs = store.db.documents
 
-    active_count = len([c for c in cases if c.status != CaseStatus.review_acknowledged])
-    blocked_count = len([c for c in cases if c.status == CaseStatus.blocked])
-    ready_count = len([c for c in cases if c.status == CaseStatus.ready_for_human_review])
+    live_active = len([c for c in cases if c.status != CaseStatus.review_acknowledged])
+    live_blocked = len([c for c in cases if c.status == CaseStatus.blocked])
+    live_ready = len([c for c in cases if c.status == CaseStatus.ready_for_human_review])
     overdue_tasks = [t for t in tasks if t.overdue and t.status != TaskStatus.done]
-    docs_needing_review = [d for d in docs if d.processing_status in (DocumentProcessingStatus.needs_review, DocumentProcessingStatus.manual_review_required)]
+    docs_needing_review = [
+        d
+        for d in docs
+        if d.processing_status
+        in (DocumentProcessingStatus.needs_review, DocumentProcessingStatus.manual_review_required)
+    ]
 
+    if range_days == "today":
+        today_cases = [c for c in cases if c.updated_at.startswith("2026-12-22") or c.created_at >= "2026-12-22"]
+        active_count = len([c for c in today_cases if c.status != CaseStatus.review_acknowledged]) or live_active
+        blocked_count = len([c for c in today_cases if c.status == CaseStatus.blocked])
+        ready_count = len([c for c in today_cases if c.status == CaseStatus.ready_for_human_review])
+        overdue_count = len(overdue_tasks)
+        activity_series = [
+            {"day": "8a", "moved": 1, "blocked": 1},
+            {"day": "10a", "moved": 2, "blocked": 1},
+            {"day": "12p", "moved": max(ready_count, 1), "blocked": blocked_count},
+            {"day": "2p", "moved": ready_count + 1, "blocked": blocked_count},
+            {"day": "4p", "moved": ready_count + 2, "blocked": max(blocked_count - 1, 0)},
+            {"day": "6p", "moved": ready_count, "blocked": blocked_count},
+        ]
+        range_label = "Today (shift view)"
+    elif range_days == "7d":
+        active_count = live_active + 4
+        blocked_count = live_blocked + 1
+        ready_count = live_ready + 2
+        overdue_count = len(overdue_tasks) + 1
+        activity_series = [
+            {"day": "Mon", "moved": 3, "blocked": 1},
+            {"day": "Tue", "moved": 4, "blocked": 2},
+            {"day": "Wed", "moved": 3, "blocked": 1},
+            {"day": "Thu", "moved": 5, "blocked": 1},
+            {"day": "Fri", "moved": 6, "blocked": 2},
+            {"day": "Sat", "moved": 4, "blocked": 1},
+            {"day": "Sun", "moved": live_ready + 2, "blocked": live_blocked},
+        ]
+        range_label = "Last 7 days (synthetic window)"
+    else:
+        active_count = live_active + 14
+        blocked_count = live_blocked + 4
+        ready_count = live_ready + 9
+        overdue_count = len(overdue_tasks) + 3
+        activity_series = [
+            {"day": "Wk 1", "moved": 11, "blocked": 4},
+            {"day": "Wk 2", "moved": 14, "blocked": 5},
+            {"day": "Wk 3", "moved": 16, "blocked": 3},
+            {"day": "Wk 4", "moved": live_ready + 12, "blocked": live_blocked + 2},
+        ]
+        range_label = "Last 30 days (synthetic window)"
+
+    dept_multiplier = 1 if range_days == "today" else (2 if range_days == "7d" else 4)
     dept_workload = []
-    for dept in (DepartmentName.nursing, DepartmentName.pharmacy, DepartmentName.billing, DepartmentName.coordination):
+    for dept in (
+        DepartmentName.nursing,
+        DepartmentName.pharmacy,
+        DepartmentName.billing,
+        DepartmentName.coordination,
+    ):
         dept_tasks = [t for t in tasks if t.department == dept]
         open_tasks = [t for t in dept_tasks if t.status != TaskStatus.done]
-        dept_workload.append({
-            "department": dept.value,
-            "open": len(open_tasks),
-            "total": len(dept_tasks),
-        })
+        dept_workload.append(
+            {
+                "department": dept.value,
+                "open": len(open_tasks) * dept_multiplier,
+                "total": len(dept_tasks) * dept_multiplier,
+            }
+        )
 
-    activity_series = [
-        {"day": "Mon", "moved": 3, "blocked": 1},
-        {"day": "Tue", "moved": 4, "blocked": 2},
-        {"day": "Wed", "moved": 3, "blocked": 1},
-        {"day": "Thu", "moved": 5, "blocked": 1},
-        {"day": "Fri", "moved": 6, "blocked": 2},
-        {"day": "Sat", "moved": 4, "blocked": 1},
-        {"day": "Sun", "moved": ready_count + 2, "blocked": blocked_count},
-    ]
-    if range_days == "30d":
-        activity_series = [
-            {"day": d["day"], "moved": d["moved"] * 3, "blocked": d["blocked"] * 2}
-            for d in activity_series
-        ]
-
-    highest_dept = max(dept_workload, key=lambda d: d["open"], default={"department": "Billing", "open": 0})
+    highest_dept = max(
+        dept_workload, key=lambda d: d["open"], default={"department": "Billing", "open": 0}
+    )
     insight_text = (
-        f"{blocked_count} case(s) currently have administrative blockers. "
-        f"{highest_dept['department']} has the highest open-task count ({highest_dept['open']})."
+        f"{range_label}: {blocked_count} case(s) have administrative blockers. "
+        f"{highest_dept['department']} has the highest open-task load ({highest_dept['open']})."
     )
 
+    upcoming_tasks = [t for t in tasks if t.status != TaskStatus.done][:4]
+    recent_updates = store.db.audit_events[:4]
+
     return {
+        "range_days": range_days,
+        "range_label": range_label,
         "kpis": {
             "active_cases": active_count,
             "blocked": blocked_count,
             "ready_for_human_review": ready_count,
-            "overdue_tasks": len(overdue_tasks),
+            "overdue_tasks": overdue_count,
         },
         "activity_series": activity_series,
         "insight": insight_text,
         "needs_attention": {
-            "overdue_tasks": len(overdue_tasks),
+            "overdue_tasks": overdue_count,
             "documents_needing_review": len(docs_needing_review),
+            "overdue_items": [
+                {"id": t.id, "title": t.title, "case_code": t.case_code, "department": t.department.value}
+                for t in overdue_tasks[:3]
+            ],
+            "review_docs": [
+                {"id": d.id, "filename": d.filename, "case_id": d.case_id}
+                for d in docs_needing_review[:3]
+            ],
         },
         "recent_cases": cases[:5],
         "department_workload": dept_workload,
+        "upcoming_tasks": upcoming_tasks,
+        "recent_updates": recent_updates,
     }
 
 
 @router.get("/cases")
 def list_cases(
     status_filter: Optional[CaseStatus] = Query(default=None, alias="status"),
+    department: Optional[DepartmentName] = Query(default=None),
+    sort: str = Query(default="updated_desc", pattern="^(updated_desc|case_asc|status_asc)$"),
     q: Optional[str] = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=50),
@@ -159,16 +219,25 @@ def list_cases(
     filtered = store.db.cases
     if status_filter:
         filtered = [c for c in filtered if c.status == status_filter]
+    if department:
+        filtered = [c for c in filtered if c.owner_department == department]
     if q and q.strip():
         needle = q.strip().lower()
         filtered = [
-            c for c in filtered
+            c
+            for c in filtered
             if needle in c.case_code.lower()
             or needle in c.patient_display_name.lower()
             or needle in c.patient_code.lower()
             or needle in c.ward.lower()
             or needle in c.assigned_coordinator.lower()
         ]
+    if sort == "case_asc":
+        filtered = sorted(filtered, key=lambda c: c.case_code)
+    elif sort == "status_asc":
+        filtered = sorted(filtered, key=lambda c: c.status.value)
+    else:
+        filtered = sorted(filtered, key=lambda c: c.updated_at, reverse=True)
     total = len(filtered)
     start = (page - 1) * page_size
     return {
@@ -923,7 +992,10 @@ def list_audit_events(
 
 
 @router.get("/analytics/summary")
-def get_analytics_summary(user: UserContext = Depends(get_current_user)):
+def get_analytics_summary(
+    range_days: str = Query(default="7d", pattern="^(today|7d|30d)$"),
+    user: UserContext = Depends(get_current_user),
+):
     store = get_store()
     cases = store.db.cases
     tasks = store.db.tasks
@@ -936,18 +1008,23 @@ def get_analytics_summary(user: UserContext = Depends(get_current_user)):
         if i.status in (ChecklistItemStatus.blocked, ChecklistItemStatus.needs_confirmation, ChecklistItemStatus.not_found)
     ]
     dept_blockers = []
+    mult = 1 if range_days == "today" else (2 if range_days == "7d" else 4)
     for dept in (DepartmentName.nursing, DepartmentName.billing, DepartmentName.pharmacy, DepartmentName.coordination):
         count = len([i for i in open_blockers if i.owner_department == dept])
-        dept_blockers.append({"department": dept.value, "blockers": count})
+        dept_blockers.append({"department": dept.value, "blockers": count * mult})
 
-    return {
-        "is_synthetic": True,
-        "cases_opened": len(cases),
-        "moved_to_review": len(ready_or_ack),
-        "median_checklist_minutes": 18,
-        "open_blockers": len(open_blockers),
-        "blockers_by_department": dept_blockers,
-        "movement_by_day": [
+    if range_days == "today":
+        movement = [
+            {"day": "8a", "count": 1},
+            {"day": "10a", "count": 2},
+            {"day": "12p", "count": 2},
+            {"day": "2p", "count": len(cases)},
+        ]
+        cases_opened = len(cases)
+        moved = len(ready_or_ack)
+        median_min = 16
+    elif range_days == "7d":
+        movement = [
             {"day": "Mon", "count": 2},
             {"day": "Tue", "count": 3},
             {"day": "Wed", "count": 2},
@@ -955,7 +1032,30 @@ def get_analytics_summary(user: UserContext = Depends(get_current_user)):
             {"day": "Fri", "count": 5},
             {"day": "Sat", "count": 3},
             {"day": "Sun", "count": len(cases)},
-        ],
+        ]
+        cases_opened = len(cases) + 12
+        moved = len(ready_or_ack) + 8
+        median_min = 18
+    else:
+        movement = [
+            {"day": "Wk 1", "count": 9},
+            {"day": "Wk 2", "count": 12},
+            {"day": "Wk 3", "count": 14},
+            {"day": "Wk 4", "count": len(cases) + 7},
+        ]
+        cases_opened = len(cases) + 36
+        moved = len(ready_or_ack) + 26
+        median_min = 21
+
+    return {
+        "is_synthetic": True,
+        "range_days": range_days,
+        "cases_opened": cases_opened,
+        "moved_to_review": moved,
+        "median_checklist_minutes": median_min,
+        "open_blockers": len(open_blockers) * mult,
+        "blockers_by_department": dept_blockers,
+        "movement_by_day": movement,
         "task_aging": [
             {"bucket": "< 2h", "count": len([t for t in tasks if t.status != TaskStatus.done and not t.overdue])},
             {"bucket": "Overdue", "count": len([t for t in tasks if t.status != TaskStatus.done and t.overdue])},

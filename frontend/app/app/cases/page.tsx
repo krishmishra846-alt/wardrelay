@@ -33,6 +33,8 @@ function CasesDirectoryInner() {
   const initialQ = searchParams.get("q") || "";
 
   const [statusFilter, setStatusFilter] = useState(initialStatus);
+  const [departmentFilter, setDepartmentFilter] = useState("all");
+  const [sortBy, setSortBy] = useState("updated_desc");
   const [query, setQuery] = useState(initialQ);
   const [page, setPage] = useState(1);
   const [cases, setCases] = useState<DischargeCase[]>([]);
@@ -43,6 +45,8 @@ function CasesDirectoryInner() {
     let active = true;
     const params = new URLSearchParams();
     if (statusFilter !== "all") params.set("status", statusFilter);
+    if (departmentFilter !== "all") params.set("department", departmentFilter);
+    params.set("sort", sortBy);
     if (query.trim()) params.set("q", query.trim());
     params.set("page", String(page));
     params.set("page_size", "10");
@@ -67,7 +71,7 @@ function CasesDirectoryInner() {
     return () => {
       active = false;
     };
-  }, [statusFilter, query, page, role]);
+  }, [statusFilter, departmentFilter, sortBy, query, page, role]);
 
   const canCreate = role === "administrator" || role === "ward_coordinator";
 
@@ -112,18 +116,51 @@ function CasesDirectoryInner() {
           ))}
         </div>
 
-        <div className="relative w-full md:w-80">
-          <Search className="h-4 w-4 text-[#73858A] absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="search"
-            value={query}
+        <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
+          <select
+            aria-label="Filter by department"
+            value={departmentFilter}
             onChange={(e) => {
-              setQuery(e.target.value);
+              setDepartmentFilter(e.target.value);
               setPage(1);
             }}
-            placeholder="Search by case ID, patient code, ward..."
-            className="w-full rounded-xl border border-[#E3ECE9] bg-white pl-9 pr-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#147D78]"
-          />
+            className="rounded-xl border border-[#E3ECE9] bg-white px-3 py-2 text-xs font-medium text-[#192F36]"
+          >
+            <option value="all">All departments</option>
+            <option value="Coordination">Coordination</option>
+            <option value="Nursing">Nursing</option>
+            <option value="Pharmacy">Pharmacy</option>
+            <option value="Billing">Billing</option>
+            <option value="Clinician">Clinician</option>
+          </select>
+
+          <select
+            aria-label="Sort cases"
+            value={sortBy}
+            onChange={(e) => {
+              setSortBy(e.target.value);
+              setPage(1);
+            }}
+            className="rounded-xl border border-[#E3ECE9] bg-white px-3 py-2 text-xs font-medium text-[#192F36]"
+          >
+            <option value="updated_desc">Sort: Recent activity</option>
+            <option value="case_asc">Sort: Case ID</option>
+            <option value="status_asc">Sort: Readiness status</option>
+          </select>
+
+          <div className="relative flex-1 md:w-64">
+            <Search className="h-4 w-4 text-[#73858A] absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setPage(1);
+              }}
+              placeholder="Search case, code, ward..."
+              className="w-full rounded-xl border border-[#E3ECE9] bg-white pl-9 pr-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#147D78]"
+            />
+          </div>
         </div>
       </div>
 

@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from app.core.config import get_settings
 from app.main import app
 from app.repositories import store as store_module
 from app.services.pdf_parser import build_synthetic_pdf
@@ -10,8 +11,12 @@ from app.services.pdf_parser import build_synthetic_pdf
 
 @pytest.fixture(autouse=True)
 def isolated_store(tmp_path: Path):
+    settings = get_settings()
+    orig_mock = settings.mock_ai
+    settings.mock_ai = True
     store_module._store_instance = store_module.WardRelayStore(data_dir=tmp_path)
     yield
+    settings.mock_ai = orig_mock
     store_module._store_instance = None
 
 
@@ -27,9 +32,14 @@ def test_health():
 
 
 def test_seeded_dashboard_and_case():
-    dash = client.get("/api/v1/dashboard/summary")
-    assert dash.status_code == 200
-    assert dash.json()["kpis"]["active_cases"] >= 5
+    dash_today = client.get("/api/v1/dashboard/summary?range_days=today")
+    dash_7d = client.get("/api/v1/dashboard/summary?range_days=7d")
+    dash_30d = client.get("/api/v1/dashboard/summary?range_days=30d")
+    assert dash_today.status_code == 200
+    assert dash_7d.status_code == 200
+    assert dash_30d.status_code == 200
+    assert dash_today.json()["kpis"]["active_cases"] < dash_7d.json()["kpis"]["active_cases"] < dash_30d.json()["kpis"]["active_cases"]
+    assert dash_today.json()["activity_series"] != dash_7d.json()["activity_series"]
 
     case_res = client.get("/api/v1/cases/WR-26018")
     assert case_res.status_code == 200
