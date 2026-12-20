@@ -34,7 +34,7 @@ export default function CaseReadinessPage() {
   const [busyId, setBusyId] = useState<string | null>(null);
 
   const load = () => {
-    apiFetch<ReadinessPayload>(`/api/v1/cases/${caseId}/readiness`, {}, role)
+    apiFetch<ReadinessPayload>(`/api/v1/cases/${caseId}/readiness`)
       .then((res) => setData(res))
       .catch((err) => toast(err instanceof Error ? err.message : "Failed to load readiness", "error"))
       .finally(() => setLoading(false));
@@ -48,11 +48,10 @@ export default function CaseReadinessPage() {
   const handleConfirm = async (itemId: string) => {
     setBusyId(itemId);
     try {
-      await apiFetch(
-        `/api/v1/checklist-items/${itemId}/confirm`,
-        { method: "POST", body: JSON.stringify({ status: "confirmed" }) },
-        role
-      );
+      await apiFetch(`/api/v1/checklist-items/${itemId}/confirm`, {
+        method: "POST",
+        body: JSON.stringify({ status: "confirmed" }),
+      });
       toast("Requirement confirmed by human attestation.", "success");
       load();
     } catch (err) {
@@ -66,20 +65,16 @@ export default function CaseReadinessPage() {
     if (!data) return;
     setBusyId(item.id);
     try {
-      await apiFetch(
-        "/api/v1/tasks",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            case_id: data.case_id,
-            title: `Confirm: ${item.title}`,
-            department: item.owner_department === "Documents" ? "Coordination" : item.owner_department,
-            priority: "high",
-            checklist_item_id: item.id,
-          }),
-        },
-        role
-      );
+      await apiFetch("/api/v1/tasks", {
+        method: "POST",
+        body: JSON.stringify({
+          case_id: data.case_id,
+          title: `Confirm: ${item.title}`,
+          department: item.owner_department === "Documents" ? "Coordination" : item.owner_department,
+          priority: "high",
+          checklist_item_id: item.id,
+        }),
+      });
       toast(`Created ${item.owner_department} task for ${item.title}.`, "success");
       load();
     } catch (err) {
@@ -92,11 +87,9 @@ export default function CaseReadinessPage() {
   const handleRecheck = async () => {
     setBusyId("recheck");
     try {
-      const res = await apiFetch<ReadinessPayload>(
-        `/api/v1/cases/${caseId}/readiness/recheck`,
-        { method: "POST" },
-        role
-      );
+      const res = await apiFetch<ReadinessPayload>(`/api/v1/cases/${caseId}/readiness/recheck`, {
+        method: "POST",
+      });
       setData(res);
       toast(`Readiness re-evaluated: ${res.status.replace(/_/g, " ")}`, "info");
     } catch (err) {

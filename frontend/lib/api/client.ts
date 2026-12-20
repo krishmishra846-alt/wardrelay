@@ -1,26 +1,7 @@
-import type { Role } from "@/types/wardrelay";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 
 export const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") || "http://localhost:8000";
-
-const ROLE_STORAGE_KEY = "wardrelay_demo_role";
-
-export function getStoredDemoRole(): Role {
-  if (typeof window === "undefined") return "administrator";
-  const saved = window.localStorage.getItem(ROLE_STORAGE_KEY) as Role | null;
-  return saved || "administrator";
-}
-
-export function setStoredDemoRole(role: Role): void {
-  if (typeof window === "undefined") return;
-  window.localStorage.setItem(ROLE_STORAGE_KEY, role);
-}
-
-export function clearStoredDemoRole(): void {
-  if (typeof window === "undefined") return;
-  window.localStorage.removeItem(ROLE_STORAGE_KEY);
-}
 
 export class ApiError extends Error {
   status: number;
@@ -30,15 +11,13 @@ export class ApiError extends Error {
   }
 }
 
-export async function apiFetch<T>(
-  path: string,
-  options: RequestInit = {},
-  roleOverride?: Role
-): Promise<T> {
-  const role = roleOverride || getStoredDemoRole();
+export async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {});
-  headers.set("X-Demo-Role", role);
-  if (typeof window !== "undefined" && !headers.has("Authorization")) {
+  if (!(options.body instanceof FormData) && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  if (typeof window !== "undefined") {
     const supabase = getSupabaseBrowserClient();
     if (supabase) {
       const { data } = await supabase.auth.getSession();
@@ -46,9 +25,6 @@ export async function apiFetch<T>(
         headers.set("Authorization", `Bearer ${data.session.access_token}`);
       }
     }
-  }
-  if (!(options.body instanceof FormData) && !headers.has("Content-Type")) {
-    headers.set("Content-Type", "application/json");
   }
 
   const res = await fetch(`${API_BASE}${path}`, {

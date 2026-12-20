@@ -1,10 +1,11 @@
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response
 
-from app.core.auth import get_current_user
+from app.core.auth import get_authenticated_identity, get_current_user
 from app.core.config import get_settings
 from app.core.permissions import (
     require_admin,
@@ -18,6 +19,7 @@ from app.core.permissions import (
 from app.models.schemas import (
     AIAssistRequest,
     AssignTaskRequest,
+    AuthIdentity,
     CaseChecklistItem,
     CaseDocument,
     CaseStatus,
@@ -25,14 +27,18 @@ from app.models.schemas import (
     ChecklistRule,
     ConfirmChecklistItemRequest,
     CreateCaseRequest,
+    CreateInvitationRequest,
     CreateReviewEventRequest,
     CreateTaskRequest,
     DepartmentName,
     DischargeCase,
     DocumentExtraction,
     DocumentProcessingStatus,
-    DocumentType,
     ExtractionReviewRequest,
+    HospitalProfile,
+    HospitalProfileUpdateRequest,
+    InvitationItem,
+    OnboardingRequest,
     ReviewEvent,
     TaskItem,
     TaskStatus,
@@ -41,8 +47,8 @@ from app.models.schemas import (
     UpdateTaskRequest,
     UserContext,
 )
-from app.repositories.store import HOSPITAL_ID, get_store, utc_now_iso
-from app.services.ai_extractor import run_ai_assist, run_gemini_extraction
+from app.repositories.supabase_store import SupabaseStore, get_supabase_store, utc_now_iso
+from app.services.ai_extractor import AIConfigurationError, run_ai_assist, run_gemini_extraction
 from app.services.checklist_engine import evaluate_case_readiness
 from app.services.pdf_parser import compute_sha256, extract_pdf_pages, validate_magic_bytes
 
@@ -52,50 +58,112 @@ ALLOWED_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png"}
 ALLOWED_CONTENT_TYPES = {"application/pdf", "image/jpeg", "image/png"}
 
 
-def _recompute_case(case_id: str) -> tuple[DischargeCase, List[CaseChecklistItem]]:
-    store = get_store()
-    case = next((c for c in store.db.cases if c.id == case_id), None)
+def _recompute_case(store: SupabaseStore, hospital_id: str, case_id: str) -> tuple[DischargeCase, List[CaseChecklistItem]]:
+    case = store.get_case(hospital_id, case_id)
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
-    items = [i for i in store.db.checklist_items if i.case_id == case_id]
-    docs = [d for d in store.db.documents if d.case_id == case_id]
-    exts = [e for e in store.db.extractions if e.case_id == case_id]
-    tasks = [t for t in store.db.tasks if t.case_id == case_id]
+    items = store.list_checklist_items(hospital_id, case.id)
+    docs = store.list_documents(hospital_id, case.id)
+    exts = store.list_extractions(hospital_id, case.id)
+    tasks = store.list_tasks(hospital_id, case.id)
+
     updated_items, new_status = evaluate_case_readiness(case.status, items, docs, exts, tasks)
-    item_map = {i.id: i for i in updated_items}
-    store.db.checklist_items = [item_map.get(i.id, i) for i in store.db.checklist_items]
+    for item in updated_items:
+        store.update_checklist_item(
+            hospital_id,
+            item.id,
+            {
+                "status": item.status.value,
+                "evidence_document_id": item.evidence_document_id,
+                "evidence_label": item.evidence_label,
+                "evidence_page": item.evidence_page,
+                "evidence_snippet": item.evidence_snippet,
+                "blocker_reason": item.blocker_reason,
+            },
+        )
+    store.update_case_status(hospital_id, case.id, new_status)
     case.status = new_status
     case.updated_at = utc_now_iso()
-    store._save()
     return case, updated_items
 
 
-@router.get("/me", response_model=UserContext)
-def get_me(user: UserContext = Depends(get_current_user)):
-    return user
+# ---------- Auth & Onboarding ----------
+@router.get("/me", response_model=AuthIdentity)
+def get_me(identity: AuthIdentity = Depends(get_authenticated_identity)):
+    return identity
 
 
-@router.post("/demo/reset")
-def reset_demo(user: UserContext = Depends(get_current_user)):
-    store = get_store()
-    store.reset_demo_data()
-    return {"status": "reset", "message": "Demo workspace restored to initial synthetic seed state."}
+@router.get("/invitations/pending", response_model=List[InvitationItem])
+def get_my_pending_invitations(
+    identity: AuthIdentity = Depends(get_authenticated_identity),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    return store.get_pending_invitations_for_email(identity.email)
 
 
+@router.post("/onboarding")
+def complete_onboarding(
+    payload: OnboardingRequest,
+    identity: AuthIdentity = Depends(get_authenticated_identity),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    try:
+        return store.onboard_hospital(identity, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@router.post("/invitations/{token}/accept")
+def accept_invitation(
+    token: str,
+    identity: AuthIdentity = Depends(get_authenticated_identity),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    try:
+        return store.accept_invitation(token, identity)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
+# ---------- Dashboard ----------
 @router.get("/dashboard/summary")
 def get_dashboard_summary(
     range_days: str = Query(default="today", pattern="^(today|7d|30d)$"),
     user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
 ):
-    store = get_store()
-    cases = store.db.cases
-    tasks = store.db.tasks
-    docs = store.db.documents
+    cases = store.list_cases(user.hospital_id)
+    tasks = store.list_tasks(user.hospital_id)
+    docs = store.list_documents(user.hospital_id)
+    audits = store.list_audit_events(user.hospital_id)
 
-    live_active = len([c for c in cases if c.status != CaseStatus.review_acknowledged])
-    live_blocked = len([c for c in cases if c.status == CaseStatus.blocked])
-    live_ready = len([c for c in cases if c.status == CaseStatus.ready_for_human_review])
-    overdue_tasks = [t for t in tasks if t.overdue and t.status != TaskStatus.done]
+    now = datetime.now(timezone.utc)
+    if range_days == "today":
+        cutoff = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        range_label = "Today"
+    elif range_days == "7d":
+        cutoff = now - timedelta(days=7)
+        range_label = "Last 7 days"
+    else:
+        cutoff = now - timedelta(days=30)
+        range_label = "Last 30 days"
+
+    def _in_range(iso_ts: str) -> bool:
+        try:
+            dt = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
+            return dt >= cutoff
+        except Exception:
+            return True
+
+    scoped_cases = [c for c in cases if _in_range(c.updated_at)]
+    scoped_tasks = [t for t in tasks if _in_range(t.updated_at)]
+
+    active_count = len([c for c in scoped_cases if c.status != CaseStatus.review_acknowledged])
+    blocked_count = len([c for c in scoped_cases if c.status == CaseStatus.blocked])
+    ready_count = len([c for c in scoped_cases if c.status == CaseStatus.ready_for_human_review])
+    overdue_tasks = [t for t in scoped_tasks if t.overdue and t.status != TaskStatus.done]
     docs_needing_review = [
         d
         for d in docs
@@ -103,50 +171,6 @@ def get_dashboard_summary(
         in (DocumentProcessingStatus.needs_review, DocumentProcessingStatus.manual_review_required)
     ]
 
-    if range_days == "today":
-        today_cases = [c for c in cases if c.updated_at.startswith("2026-12-22") or c.created_at >= "2026-12-22"]
-        active_count = len([c for c in today_cases if c.status != CaseStatus.review_acknowledged]) or live_active
-        blocked_count = len([c for c in today_cases if c.status == CaseStatus.blocked])
-        ready_count = len([c for c in today_cases if c.status == CaseStatus.ready_for_human_review])
-        overdue_count = len(overdue_tasks)
-        activity_series = [
-            {"day": "8a", "moved": 1, "blocked": 1},
-            {"day": "10a", "moved": 2, "blocked": 1},
-            {"day": "12p", "moved": max(ready_count, 1), "blocked": blocked_count},
-            {"day": "2p", "moved": ready_count + 1, "blocked": blocked_count},
-            {"day": "4p", "moved": ready_count + 2, "blocked": max(blocked_count - 1, 0)},
-            {"day": "6p", "moved": ready_count, "blocked": blocked_count},
-        ]
-        range_label = "Today (shift view)"
-    elif range_days == "7d":
-        active_count = live_active + 4
-        blocked_count = live_blocked + 1
-        ready_count = live_ready + 2
-        overdue_count = len(overdue_tasks) + 1
-        activity_series = [
-            {"day": "Mon", "moved": 3, "blocked": 1},
-            {"day": "Tue", "moved": 4, "blocked": 2},
-            {"day": "Wed", "moved": 3, "blocked": 1},
-            {"day": "Thu", "moved": 5, "blocked": 1},
-            {"day": "Fri", "moved": 6, "blocked": 2},
-            {"day": "Sat", "moved": 4, "blocked": 1},
-            {"day": "Sun", "moved": live_ready + 2, "blocked": live_blocked},
-        ]
-        range_label = "Last 7 days (synthetic window)"
-    else:
-        active_count = live_active + 14
-        blocked_count = live_blocked + 4
-        ready_count = live_ready + 9
-        overdue_count = len(overdue_tasks) + 3
-        activity_series = [
-            {"day": "Wk 1", "moved": 11, "blocked": 4},
-            {"day": "Wk 2", "moved": 14, "blocked": 5},
-            {"day": "Wk 3", "moved": 16, "blocked": 3},
-            {"day": "Wk 4", "moved": live_ready + 12, "blocked": live_blocked + 2},
-        ]
-        range_label = "Last 30 days (synthetic window)"
-
-    dept_multiplier = 1 if range_days == "today" else (2 if range_days == "7d" else 4)
     dept_workload = []
     for dept in (
         DepartmentName.nursing,
@@ -154,26 +178,43 @@ def get_dashboard_summary(
         DepartmentName.billing,
         DepartmentName.coordination,
     ):
-        dept_tasks = [t for t in tasks if t.department == dept]
+        dept_tasks = [t for t in scoped_tasks if t.department == dept]
         open_tasks = [t for t in dept_tasks if t.status != TaskStatus.done]
         dept_workload.append(
             {
                 "department": dept.value,
-                "open": len(open_tasks) * dept_multiplier,
-                "total": len(dept_tasks) * dept_multiplier,
+                "open": len(open_tasks),
+                "total": len(dept_tasks),
             }
         )
 
-    highest_dept = max(
-        dept_workload, key=lambda d: d["open"], default={"department": "Billing", "open": 0}
-    )
-    insight_text = (
-        f"{range_label}: {blocked_count} case(s) have administrative blockers. "
-        f"{highest_dept['department']} has the highest open-task load ({highest_dept['open']})."
-    )
+    # Real activity series grouped by date (empty if no cases yet)
+    activity_series = []
+    if scoped_cases:
+        buckets: dict[str, dict[str, int]] = {}
+        for c in scoped_cases:
+            label = c.updated_at[:10]
+            if label not in buckets:
+                buckets[label] = {"moved": 0, "blocked": 0}
+            if c.status in (CaseStatus.ready_for_human_review, CaseStatus.review_acknowledged):
+                buckets[label]["moved"] += 1
+            elif c.status == CaseStatus.blocked:
+                buckets[label]["blocked"] += 1
+        activity_series = [
+            {"day": k[5:], "moved": v["moved"], "blocked": v["blocked"]}
+            for k, v in sorted(buckets.items())
+        ]
 
-    upcoming_tasks = [t for t in tasks if t.status != TaskStatus.done][:4]
-    recent_updates = store.db.audit_events[:4]
+    if not cases:
+        insight_text = "Your workspace is ready. Create your first discharge case or configure checklist rules to begin."
+    else:
+        highest_dept = max(
+            dept_workload, key=lambda d: d["open"], default={"department": "Coordination", "open": 0}
+        )
+        insight_text = (
+            f"{range_label}: {blocked_count} case(s) have administrative blockers. "
+            f"{highest_dept['department']} currently has {highest_dept['open']} open task(s)."
+        )
 
     return {
         "range_days": range_days,
@@ -182,12 +223,12 @@ def get_dashboard_summary(
             "active_cases": active_count,
             "blocked": blocked_count,
             "ready_for_human_review": ready_count,
-            "overdue_tasks": overdue_count,
+            "overdue_tasks": len(overdue_tasks),
         },
         "activity_series": activity_series,
         "insight": insight_text,
         "needs_attention": {
-            "overdue_tasks": overdue_count,
+            "overdue_tasks": len(overdue_tasks),
             "documents_needing_review": len(docs_needing_review),
             "overdue_items": [
                 {"id": t.id, "title": t.title, "case_code": t.case_code, "department": t.department.value}
@@ -200,11 +241,12 @@ def get_dashboard_summary(
         },
         "recent_cases": cases[:5],
         "department_workload": dept_workload,
-        "upcoming_tasks": upcoming_tasks,
-        "recent_updates": recent_updates,
+        "upcoming_tasks": [t for t in tasks if t.status != TaskStatus.done][:4],
+        "recent_updates": audits[:4],
     }
 
 
+# ---------- Cases ----------
 @router.get("/cases")
 def list_cases(
     status_filter: Optional[CaseStatus] = Query(default=None, alias="status"),
@@ -214,9 +256,9 @@ def list_cases(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=50),
     user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
 ):
-    store = get_store()
-    filtered = store.db.cases
+    filtered = store.list_cases(user.hospital_id)
     if status_filter:
         filtered = [c for c in filtered if c.status == status_filter]
     if department:
@@ -249,101 +291,112 @@ def list_cases(
 
 
 @router.post("/cases", response_model=DischargeCase, status_code=status.HTTP_201_CREATED)
-def create_case(payload: CreateCaseRequest, user: UserContext = Depends(get_current_user)):
+def create_case(
+    payload: CreateCaseRequest,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
     require_case_creation(user)
-    store = get_store()
-    with store._lock:
-        if any(c.admission_reference.lower() == payload.admission_reference.strip().lower() for c in store.db.cases):
-            raise HTTPException(status_code=409, detail="Admission reference already exists in this hospital.")
-        next_num = 26019 + len(store.db.cases)
-        case_code = f"WR-{next_num}"
-        case_id = f"case-{uuid.uuid4().hex[:8]}"
-        now = utc_now_iso()
-        new_case = DischargeCase(
-            id=case_id,
-            hospital_id=HOSPITAL_ID,
-            case_code=case_code,
-            patient_display_name=payload.patient_display_name.strip(),
-            patient_code=payload.patient_code.strip(),
-            ward=payload.ward.strip(),
-            bed=payload.bed.strip(),
-            admission_reference=payload.admission_reference.strip(),
-            assigned_coordinator=payload.assigned_coordinator.strip(),
-            status=CaseStatus.pending,
-            owner_department=DepartmentName.coordination,
-            created_at=now,
-            updated_at=now,
-        )
-        store.db.cases.insert(0, new_case)
+    existing = store.list_cases(user.hospital_id)
+    if any(c.admission_reference.lower() == payload.admission_reference.strip().lower() for c in existing):
+        raise HTTPException(status_code=409, detail="Admission reference already exists in this hospital.")
 
-        for rule in sorted([r for r in store.db.rules if r.active], key=lambda r: r.sort_order):
-            store.db.checklist_items.append(
-                CaseChecklistItem(
-                    id=f"chk-{case_id}-{rule.id}",
-                    hospital_id=HOSPITAL_ID,
-                    case_id=case_id,
-                    rule_id=rule.id,
-                    title=rule.title,
-                    description=rule.description,
-                    requirement_type=rule.requirement_type,
-                    document_type=rule.document_type,
-                    owner_department=rule.owner_department,
-                    required=rule.required,
-                    status=ChecklistItemStatus.not_found,
-                )
-            )
+    next_num = 1001 + len(existing)
+    case_code = f"WR-{next_num}"
+    case_id = str(uuid.uuid4())
+    now = utc_now_iso()
 
-        store.add_audit(
-            actor_id=user.user_id,
-            actor_name=user.name,
-            actor_role=user.role.value,
-            event_type="case_created",
-            summary=f"Created synthetic discharge case {case_code}",
-            case_id=case_id,
-            case_code=case_code,
+    new_case = store.create_case(
+        user.hospital_id,
+        {
+            "id": case_id,
+            "hospital_id": user.hospital_id,
+            "case_code": case_code,
+            "patient_display_name": payload.patient_display_name.strip(),
+            "patient_code": payload.patient_code.strip(),
+            "ward": payload.ward.strip(),
+            "bed": payload.bed.strip(),
+            "admission_reference": payload.admission_reference.strip(),
+            "assigned_coordinator": payload.assigned_coordinator.strip(),
+            "status": CaseStatus.pending.value,
+            "owner_department": DepartmentName.coordination.value,
+            "created_at": now,
+            "updated_at": now,
+        },
+    )
+
+    rules = [r for r in store.list_rules(user.hospital_id) if r.active]
+    for rule in rules:
+        store.insert_checklist_item(
+            {
+                "id": str(uuid.uuid4()),
+                "hospital_id": user.hospital_id,
+                "case_id": case_id,
+                "rule_id": rule.id,
+                "title": rule.title,
+                "description": rule.description,
+                "requirement_type": rule.requirement_type,
+                "document_type": rule.document_type.value if rule.document_type else None,
+                "owner_department": rule.owner_department.value,
+                "required": rule.required,
+                "status": ChecklistItemStatus.not_found.value,
+            }
         )
-        store._save()
-        return new_case
+
+    store.add_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="case_created",
+        summary=f"Created discharge case {case_code}",
+        case_id=case_id,
+        case_code=case_code,
+    )
+    return new_case
 
 
 @router.get("/cases/{case_id}")
-def get_case_detail(case_id: str, user: UserContext = Depends(get_current_user)):
-    store = get_store()
-    case = next((c for c in store.db.cases if c.id == case_id or c.case_code == case_id), None)
+def get_case_detail(
+    case_id: str,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    case = store.get_case(user.hospital_id, case_id)
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
-    docs = [d for d in store.db.documents if d.case_id == case.id]
-    checklist = [i for i in store.db.checklist_items if i.case_id == case.id]
-    tasks = [t for t in store.db.tasks if t.case_id == case.id]
-    timeline = [a for a in store.db.audit_events if a.case_id == case.id]
-    reviews = [r for r in store.db.review_events if r.case_id == case.id]
     return {
         "case": case,
-        "documents": docs,
-        "checklist_items": checklist,
-        "tasks": tasks,
-        "timeline": timeline,
-        "review_events": reviews,
+        "documents": store.list_documents(user.hospital_id, case.id),
+        "checklist_items": store.list_checklist_items(user.hospital_id, case.id),
+        "tasks": store.list_tasks(user.hospital_id, case.id),
+        "timeline": store.list_audit_events(user.hospital_id, case.id),
+        "review_events": store.list_review_events(user.hospital_id, case.id),
     }
 
 
+# ---------- Documents ----------
 @router.get("/documents")
-def list_all_documents(user: UserContext = Depends(get_current_user)):
-    store = get_store()
-    case_map = {c.id: c.case_code for c in store.db.cases}
-    return [
-        {**d.model_dump(), "case_code": case_map.get(d.case_id, "")}
-        for d in store.db.documents
-    ]
+def list_all_documents(
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    docs = store.list_documents(user.hospital_id)
+    cases = store.list_cases(user.hospital_id)
+    case_map = {c.id: c.case_code for c in cases}
+    return [{**d.model_dump(), "case_code": case_map.get(d.case_id, "")} for d in docs]
 
 
 @router.get("/cases/{case_id}/documents")
-def list_case_documents(case_id: str, user: UserContext = Depends(get_current_user)):
-    store = get_store()
-    case = next((c for c in store.db.cases if c.id == case_id or c.case_code == case_id), None)
+def list_case_documents(
+    case_id: str,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    case = store.get_case(user.hospital_id, case_id)
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
-    return [d for d in store.db.documents if d.case_id == case.id]
+    return store.list_documents(user.hospital_id, case.id)
 
 
 @router.post("/cases/{case_id}/documents", response_model=CaseDocument, status_code=status.HTTP_201_CREATED)
@@ -351,11 +404,11 @@ async def upload_case_document(
     case_id: str,
     file: UploadFile = File(...),
     user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
 ):
     require_document_upload(user)
     settings = get_settings()
-    store = get_store()
-    case = next((c for c in store.db.cases if c.id == case_id or c.case_code == case_id), None)
+    case = store.get_case(user.hospital_id, case_id)
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
 
@@ -379,10 +432,8 @@ async def upload_case_document(
         raise HTTPException(status_code=400, detail="File signature does not match declared file type.")
 
     file_hash = compute_sha256(raw)
-    existing_dup = next(
-        (d for d in store.db.documents if d.case_id == case.id and d.file_hash == file_hash),
-        None,
-    )
+    existing_docs = store.list_documents(user.hospital_id, case.id)
+    existing_dup = next((d for d in existing_docs if d.file_hash == file_hash), None)
 
     pages = []
     proc_status = DocumentProcessingStatus.not_extracted
@@ -394,198 +445,182 @@ async def upload_case_document(
         pages = [{"page": 1, "text": "", "char_count": 0}]
         proc_status = DocumentProcessingStatus.manual_review_required
 
-    doc_id = f"doc-{uuid.uuid4().hex[:8]}"
-    storage_name = f"{uuid.uuid4().hex}{ext}"
-    storage_path = store.uploads_dir / storage_name
-    storage_path.write_bytes(raw)
+    doc_id = str(uuid.uuid4())
+    storage_key = f"{user.hospital_id}/{case.id}/{uuid.uuid4().hex}{ext}"
+    store.upload_document_bytes(storage_key, raw, content_type)
     now = utc_now_iso()
 
-    doc = CaseDocument(
-        id=doc_id,
-        hospital_id=HOSPITAL_ID,
-        case_id=case.id,
-        filename=filename,
-        content_type=content_type,
-        size_bytes=len(raw),
-        file_hash=file_hash,
-        storage_key=f"uploads/{storage_name}",
-        uploaded_by=user.name,
-        uploaded_by_role=user.role,
-        processing_status=proc_status,
-        is_duplicate=existing_dup is not None,
-        duplicate_of_filename=existing_dup.filename if existing_dup else None,
-        page_count=max(len(pages), 1),
-        extracted_pages=pages,
-        created_at=now,
-        updated_at=now,
+    doc = store.insert_document(
+        {
+            "id": doc_id,
+            "hospital_id": user.hospital_id,
+            "case_id": case.id,
+            "filename": filename,
+            "content_type": content_type,
+            "size_bytes": len(raw),
+            "file_hash": file_hash,
+            "storage_key": storage_key,
+            "uploaded_by": user.name,
+            "uploaded_by_role": user.role.value,
+            "processing_status": proc_status.value,
+            "is_duplicate": existing_dup is not None,
+            "duplicate_of_filename": existing_dup.filename if existing_dup else None,
+            "page_count": max(len(pages), 1),
+            "extracted_pages": pages,
+            "created_at": now,
+            "updated_at": now,
+        }
     )
 
-    with store._lock:
-        store.db.documents.insert(0, doc)
-        dup_note = f" (Duplicate hash of {existing_dup.filename})" if existing_dup else ""
-        store.add_audit(
-            actor_id=user.user_id,
-            actor_name=user.name,
-            actor_role=user.role.value,
-            event_type="document_uploaded",
-            summary=f"Uploaded {filename}{dup_note}",
-            case_id=case.id,
-            case_code=case.case_code,
-        )
-        store._save()
-
+    dup_note = f" (Duplicate hash of {existing_dup.filename})" if existing_dup else ""
+    store.add_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="document_uploaded",
+        summary=f"Uploaded {filename}{dup_note}",
+        case_id=case.id,
+        case_code=case.case_code,
+    )
     return doc
 
 
-@router.post("/cases/{case_id}/documents/demo-pack")
-def load_demo_document_pack(case_id: str, user: UserContext = Depends(get_current_user)):
-    require_document_upload(user)
-    store = get_store()
-    case = next((c for c in store.db.cases if c.id == case_id or c.case_code == case_id), None)
-    if not case:
-        raise HTTPException(status_code=404, detail="Case not found")
-
-    added = []
-    with store._lock:
-        for pdf_path in sorted(store.fixtures_dir.glob("*.pdf")):
-            raw = pdf_path.read_bytes()
-            file_hash = compute_sha256(raw)
-            if any(d.case_id == case.id and d.file_hash == file_hash for d in store.db.documents):
-                continue
-            pages, _ = extract_pdf_pages(raw)
-            doc_id = f"doc-{uuid.uuid4().hex[:8]}"
-            now = utc_now_iso()
-            doc = CaseDocument(
-                id=doc_id,
-                hospital_id=HOSPITAL_ID,
-                case_id=case.id,
-                filename=pdf_path.name,
-                content_type="application/pdf",
-                size_bytes=len(raw),
-                file_hash=file_hash,
-                storage_key=f"demo_fixtures/{pdf_path.name}",
-                uploaded_by=user.name,
-                uploaded_by_role=user.role,
-                processing_status=DocumentProcessingStatus.not_extracted,
-                page_count=len(pages),
-                extracted_pages=pages,
-                created_at=now,
-                updated_at=now,
-            )
-            store.db.documents.insert(0, doc)
-            added.append(doc)
-
-        store.add_audit(
-            actor_id=user.user_id,
-            actor_name=user.name,
-            actor_role=user.role.value,
-            event_type="demo_pack_loaded",
-            summary=f"Loaded {len(added)} synthetic demo document(s)",
-            case_id=case.id,
-            case_code=case.case_code,
-        )
-        store._save()
-    return {"added_count": len(added), "documents": added}
-
-
 @router.get("/documents/{document_id}")
-def get_document_detail(document_id: str, user: UserContext = Depends(get_current_user)):
-    store = get_store()
-    doc = next((d for d in store.db.documents if d.id == document_id), None)
+def get_document_detail(
+    document_id: str,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    doc = store.get_document(user.hospital_id, document_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
-    ext = next((e for e in store.db.extractions if e.document_id == doc.id), None)
-    case = next((c for c in store.db.cases if c.id == doc.case_id), None)
-    return {
-        "document": doc,
-        "extraction": ext,
-        "case": case,
-    }
+    ext = store.get_extraction_by_doc(user.hospital_id, doc.id)
+    case = store.get_case(user.hospital_id, doc.case_id)
+    return {"document": doc, "extraction": ext, "case": case}
 
 
 @router.get("/documents/{document_id}/content")
-def get_document_content(document_id: str, user: UserContext = Depends(get_current_user)):
-    store = get_store()
-    doc = next((d for d in store.db.documents if d.id == document_id), None)
+def get_document_content(
+    document_id: str,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    doc = store.get_document(user.hospital_id, document_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
-    file_path = store.data_dir / doc.storage_key
-    if not file_path.exists():
-        raise HTTPException(status_code=404, detail="Stored document file not found")
+    raw = store.download_document_bytes(doc.storage_key)
     return Response(
-        content=file_path.read_bytes(),
+        content=raw,
         media_type=doc.content_type,
         headers={"Content-Disposition": f'inline; filename="{doc.filename}"'},
     )
 
 
-@router.post("/documents/{document_id}/extract")
-def extract_document(document_id: str, user: UserContext = Depends(get_current_user)):
-    require_document_upload(user)
-    store = get_store()
-    doc = next((d for d in store.db.documents if d.id == document_id), None)
+@router.delete("/documents/{document_id}")
+def delete_document(
+    document_id: str,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    require_case_creation(user)
+    doc = store.get_document(user.hospital_id, document_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
-    case = next((c for c in store.db.cases if c.id == doc.case_id), None)
+    case = store.get_case(user.hospital_id, doc.case_id)
+    store.delete_document(user.hospital_id, doc)
+    store.add_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="document_deleted",
+        summary=f"Deleted document {doc.filename}",
+        case_id=doc.case_id,
+        case_code=case.case_code if case else None,
+    )
+    return {"status": "deleted"}
+
+
+@router.post("/documents/{document_id}/extract", response_model=DocumentExtraction)
+def extract_document(
+    document_id: str,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    require_document_upload(user)
+    doc = store.get_document(user.hospital_id, document_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+    case = store.get_case(user.hospital_id, doc.case_id)
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
 
     try:
-        payload, model_used, is_mock = run_gemini_extraction(doc.filename, case.case_code, doc.extracted_pages)
+        payload, model_used = run_gemini_extraction(doc.filename, case.case_code, doc.extracted_pages)
+    except AIConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     except Exception as exc:
-        with store._lock:
-            doc.processing_status = DocumentProcessingStatus.extraction_failed
-            doc.extraction_error = str(exc)
-            doc.updated_at = utc_now_iso()
-            store._save()
+        store.update_document(
+            user.hospital_id,
+            doc.id,
+            {
+                "processing_status": DocumentProcessingStatus.extraction_failed.value,
+                "extraction_error": str(exc),
+                "updated_at": utc_now_iso(),
+            },
+        )
         raise HTTPException(
             status_code=502,
             detail=f"AI extraction unavailable; manual review path available. ({exc})",
         )
 
     now = utc_now_iso()
-    ext_id = doc.extraction_id or f"ext-{uuid.uuid4().hex[:8]}"
-    extraction = DocumentExtraction(
-        id=ext_id,
-        document_id=doc.id,
-        case_id=case.id,
-        hospital_id=HOSPITAL_ID,
-        document_type=payload.document_type,
-        case_reference=payload.case_reference,
-        document_date=payload.document_date,
-        facility_name=payload.facility_name,
-        signature_marker=payload.signature_marker,
-        fields=payload.fields,
-        is_mock=is_mock,
-        model_used=model_used,
-        human_reviewed=False,
-        created_at=now,
-        updated_at=now,
+    ext_id = doc.extraction_id or str(uuid.uuid4())
+    extraction = store.upsert_extraction(
+        {
+            "id": ext_id,
+            "document_id": doc.id,
+            "case_id": case.id,
+            "hospital_id": user.hospital_id,
+            "document_type": payload.document_type.value,
+            "case_reference": payload.case_reference,
+            "document_date": payload.document_date,
+            "facility_name": payload.facility_name,
+            "signature_marker": payload.signature_marker.value,
+            "fields_json": [f.model_dump() for f in payload.fields],
+            "is_mock": False,
+            "model_used": model_used,
+            "human_reviewed": False,
+            "updated_at": now,
+        }
     )
 
-    with store._lock:
-        store.db.extractions = [e for e in store.db.extractions if e.id != ext_id]
-        store.db.extractions.insert(0, extraction)
-        doc.extraction_id = ext_id
-        doc.detected_type = payload.document_type
-        doc.processing_status = DocumentProcessingStatus.needs_review
-        doc.extraction_error = None
-        doc.updated_at = now
+    store.update_document(
+        user.hospital_id,
+        doc.id,
+        {
+            "extraction_id": extraction.id,
+            "detected_type": payload.document_type.value,
+            "processing_status": DocumentProcessingStatus.needs_review.value,
+            "extraction_error": None,
+            "updated_at": now,
+        },
+    )
 
-        label = "Sample AI output / Demo mode" if is_mock else model_used
-        store.add_audit(
-            actor_id="system-ai",
-            actor_name="WardRelay AI",
-            actor_role="ai_extractor",
-            event_type="extraction_completed",
-            summary=f"Extracted {doc.filename} as {payload.document_type.value} ({label})",
-            case_id=case.id,
-            case_code=case.case_code,
-            is_mock=is_mock,
-        )
-        store._save()
+    store.add_audit(
+        hospital_id=user.hospital_id,
+        actor_id="system-ai",
+        actor_name="WardRelay AI",
+        actor_role="ai_extractor",
+        event_type="extraction_completed",
+        summary=f"Extracted {doc.filename} as {payload.document_type.value} ({model_used})",
+        case_id=case.id,
+        case_code=case.case_code,
+        is_mock=False,
+    )
 
-    _recompute_case(case.id)
+    _recompute_case(store, user.hospital_id, case.id)
     return extraction
 
 
@@ -594,63 +629,74 @@ def review_extraction(
     extraction_id: str,
     payload: ExtractionReviewRequest,
     user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
 ):
     require_document_upload(user)
-    store = get_store()
-    ext = next((e for e in store.db.extractions if e.id == extraction_id), None)
+    ext = store.get_extraction(user.hospital_id, extraction_id)
     if not ext:
         raise HTTPException(status_code=404, detail="Extraction not found")
-    doc = next((d for d in store.db.documents if d.id == ext.document_id), None)
-    case = next((c for c in store.db.cases if c.id == ext.case_id), None)
+    doc = store.get_document(user.hospital_id, ext.document_id)
+    case = store.get_case(user.hospital_id, ext.case_id)
 
     now = utc_now_iso()
-    with store._lock:
-        if payload.document_type:
-            ext.document_type = payload.document_type
-        if payload.case_reference is not None:
-            ext.case_reference = payload.case_reference
-        if payload.document_date is not None:
-            ext.document_date = payload.document_date
-        if payload.signature_marker is not None:
-            ext.signature_marker = payload.signature_marker
+    updated = store.upsert_extraction(
+        {
+            "hospital_id": user.hospital_id,
+            "document_id": ext.document_id,
+            "case_id": ext.case_id,
+            "document_type": (payload.document_type or ext.document_type).value,
+            "case_reference": payload.case_reference if payload.case_reference is not None else ext.case_reference,
+            "document_date": payload.document_date if payload.document_date is not None else ext.document_date,
+            "signature_marker": (payload.signature_marker or ext.signature_marker).value,
+            "fields_json": [f.model_dump() for f in payload.fields],
+            "human_reviewed": payload.action == "confirm",
+            "reviewed_by": user.name,
+            "reviewed_at": now,
+            "updated_at": now,
+        }
+    )
 
-        ext.fields = payload.fields
-        ext.human_reviewed = payload.action == "confirm"
-        ext.reviewed_by = user.name
-        ext.reviewed_at = now
-        ext.updated_at = now
-
-        if doc:
-            doc.detected_type = ext.document_type
-            doc.processing_status = (
-                DocumentProcessingStatus.reviewed
-                if payload.action == "confirm"
-                else DocumentProcessingStatus.needs_review
-            )
-            doc.updated_at = now
-
-        store.add_audit(
-            actor_id=user.user_id,
-            actor_name=user.name,
-            actor_role=user.role.value,
-            event_type="extraction_reviewed",
-            summary=f"{'Confirmed' if payload.action == 'confirm' else 'Flagged'} extracted fields for {doc.filename if doc else ext.document_id}",
-            case_id=ext.case_id,
-            case_code=case.case_code if case else None,
+    if doc:
+        store.update_document(
+            user.hospital_id,
+            doc.id,
+            {
+                "detected_type": updated.document_type.value,
+                "processing_status": (
+                    DocumentProcessingStatus.reviewed.value
+                    if payload.action == "confirm"
+                    else DocumentProcessingStatus.needs_review.value
+                ),
+                "updated_at": now,
+            },
         )
-        store._save()
 
-    _recompute_case(ext.case_id)
-    return ext
+    store.add_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="extraction_reviewed",
+        summary=f"{'Confirmed' if payload.action == 'confirm' else 'Flagged'} extracted fields for {doc.filename if doc else ext.document_id}",
+        case_id=ext.case_id,
+        case_code=case.case_code if case else None,
+    )
+
+    _recompute_case(store, user.hospital_id, ext.case_id)
+    return updated
 
 
+# ---------- Readiness ----------
 @router.get("/cases/{case_id}/readiness")
-def get_case_readiness(case_id: str, user: UserContext = Depends(get_current_user)):
-    store = get_store()
-    case = next((c for c in store.db.cases if c.id == case_id or c.case_code == case_id), None)
+def get_case_readiness(
+    case_id: str,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    case = store.get_case(user.hospital_id, case_id)
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
-    items = [i for i in store.db.checklist_items if i.case_id == case.id]
+    items = store.list_checklist_items(user.hospital_id, case.id)
     return {
         "case_id": case.id,
         "case_code": case.case_code,
@@ -662,13 +708,17 @@ def get_case_readiness(case_id: str, user: UserContext = Depends(get_current_use
 
 
 @router.post("/cases/{case_id}/readiness/recheck")
-def recheck_case_readiness(case_id: str, user: UserContext = Depends(get_current_user)):
-    store = get_store()
-    case = next((c for c in store.db.cases if c.id == case_id or c.case_code == case_id), None)
+def recheck_case_readiness(
+    case_id: str,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    case = store.get_case(user.hospital_id, case_id)
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
-    updated_case, items = _recompute_case(case.id)
+    updated_case, items = _recompute_case(store, user.hospital_id, case.id)
     store.add_audit(
+        hospital_id=user.hospital_id,
         actor_id=user.user_id,
         actor_name=user.name,
         actor_role=user.role.value,
@@ -677,7 +727,6 @@ def recheck_case_readiness(case_id: str, user: UserContext = Depends(get_current
         case_id=updated_case.id,
         case_code=updated_case.case_code,
     )
-    store._save()
     return {
         "case_id": updated_case.id,
         "case_code": updated_case.case_code,
@@ -693,100 +742,104 @@ def confirm_checklist_item(
     item_id: str,
     payload: ConfirmChecklistItemRequest,
     user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
 ):
-    store = get_store()
-    item = next((i for i in store.db.checklist_items if i.id == item_id), None)
+    items = store.list_checklist_items(user.hospital_id)
+    item = next((i for i in items if i.id == item_id), None)
     if not item:
         raise HTTPException(status_code=404, detail="Checklist item not found")
 
     require_checklist_confirmation(user, item.owner_department)
-    case = next((c for c in store.db.cases if c.id == item.case_id), None)
-
+    case = store.get_case(user.hospital_id, item.case_id)
     now = utc_now_iso()
-    with store._lock:
-        item.status = payload.status
-        if payload.status == ChecklistItemStatus.confirmed:
-            item.confirmed_by = user.name
-            item.confirmed_at = now
-            item.blocker_reason = None
-        else:
-            item.blocker_reason = payload.note or "Returned to needs confirmation"
 
-        store.add_audit(
-            actor_id=user.user_id,
-            actor_name=user.name,
-            actor_role=user.role.value,
-            event_type="checklist_confirmed",
-            summary=f"Marked '{item.title}' as {payload.status.value}",
-            case_id=item.case_id,
-            case_code=case.case_code if case else None,
-        )
-        store._save()
+    updates: dict = {"status": payload.status.value}
+    if payload.status == ChecklistItemStatus.confirmed:
+        updates["confirmed_by"] = user.name
+        updates["confirmed_at"] = now
+        updates["blocker_reason"] = None
+    else:
+        updates["blocker_reason"] = payload.note or "Returned to needs confirmation"
 
-    _recompute_case(item.case_id)
-    return item
+    updated = store.update_checklist_item(user.hospital_id, item_id, updates)
+    store.add_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="checklist_confirmed",
+        summary=f"Marked '{item.title}' as {payload.status.value}",
+        case_id=item.case_id,
+        case_code=case.case_code if case else None,
+    )
+    _recompute_case(store, user.hospital_id, item.case_id)
+    return updated
 
 
+# ---------- Tasks ----------
 @router.get("/tasks")
 def list_tasks(
     department: Optional[DepartmentName] = Query(default=None),
     assigned_to_me: bool = Query(default=False),
     case_id: Optional[str] = Query(default=None),
     user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
 ):
-    store = get_store()
-    tasks = store.db.tasks
+    tasks = store.list_tasks(user.hospital_id, case_id)
     if department:
         tasks = [t for t in tasks if t.department == department]
     if assigned_to_me:
         tasks = [t for t in tasks if t.assigned_to == user.user_id or t.assigned_to_name == user.name]
-    if case_id:
-        tasks = [t for t in tasks if t.case_id == case_id]
     return tasks
 
 
 @router.post("/tasks", response_model=TaskItem, status_code=status.HTTP_201_CREATED)
-def create_task(payload: CreateTaskRequest, user: UserContext = Depends(get_current_user)):
+def create_task(
+    payload: CreateTaskRequest,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
     require_task_assignment(user)
-    store = get_store()
-    case = next((c for c in store.db.cases if c.id == payload.case_id or c.case_code == payload.case_id), None)
+    case = store.get_case(user.hospital_id, payload.case_id)
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
 
     now = utc_now_iso()
-    member = next((m for m in store.db.members if m.name == payload.assigned_to_name), None)
-    task = TaskItem(
-        id=f"task-{uuid.uuid4().hex[:8]}",
-        hospital_id=HOSPITAL_ID,
+    members = store.list_members(user.hospital_id)
+    member = next((m for m in members if m.name == payload.assigned_to_name), None)
+
+    task = store.insert_task(
+        {
+            "id": str(uuid.uuid4()),
+            "hospital_id": user.hospital_id,
+            "case_id": case.id,
+            "case_code": case.case_code,
+            "title": payload.title.strip(),
+            "description": payload.description,
+            "department": payload.department.value,
+            "assigned_to": member.user_id if member else None,
+            "assigned_to_name": payload.assigned_to_name or (member.name if member else None),
+            "priority": payload.priority.value,
+            "status": TaskStatus.todo.value,
+            "due_at": payload.due_at or now,
+            "overdue": False,
+            "checklist_item_id": payload.checklist_item_id,
+            "created_at": now,
+            "updated_at": now,
+        }
+    )
+
+    store.add_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="task_created",
+        summary=f"Created task '{task.title}' for {task.department.value}",
         case_id=case.id,
         case_code=case.case_code,
-        title=payload.title.strip(),
-        description=payload.description,
-        department=payload.department,
-        assigned_to=member.id if member else None,
-        assigned_to_name=payload.assigned_to_name or (member.name if member else None),
-        priority=payload.priority,
-        status=TaskStatus.todo,
-        due_at=payload.due_at or now,
-        overdue=False,
-        checklist_item_id=payload.checklist_item_id,
-        created_at=now,
-        updated_at=now,
     )
-    with store._lock:
-        store.db.tasks.insert(0, task)
-        store.add_audit(
-            actor_id=user.user_id,
-            actor_name=user.name,
-            actor_role=user.role.value,
-            event_type="task_created",
-            summary=f"Created task '{task.title}' for {task.department.value}",
-            case_id=case.id,
-            case_code=case.case_code,
-        )
-        store._save()
-
-    _recompute_case(case.id)
+    _recompute_case(store, user.hospital_id, case.id)
     return task
 
 
@@ -795,47 +848,50 @@ def update_task(
     task_id: str,
     payload: UpdateTaskRequest,
     user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
 ):
-    store = get_store()
-    task = next((t for t in store.db.tasks if t.id == task_id), None)
+    task = store.get_task(user.hospital_id, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
 
     require_task_update(user, task.department)
     now = utc_now_iso()
+    updates: dict = {"updated_at": now}
 
-    with store._lock:
-        if payload.status is not None:
-            task.status = payload.status
-            if payload.status == TaskStatus.done:
-                task.completed_by = user.name
-                task.completed_at = now
-                task.overdue = False
-                task.completion_note = payload.completion_note or task.completion_note
-                if task.checklist_item_id:
-                    chk = next((i for i in store.db.checklist_items if i.id == task.checklist_item_id), None)
-                    if chk:
-                        chk.status = ChecklistItemStatus.confirmed
-                        chk.confirmed_by = user.name
-                        chk.confirmed_at = now
-                        chk.blocker_reason = None
-        if payload.priority is not None:
-            task.priority = payload.priority
-        task.updated_at = now
+    if payload.status is not None:
+        updates["status"] = payload.status.value
+        if payload.status == TaskStatus.done:
+            updates["completed_by"] = user.name
+            updates["completed_at"] = now
+            updates["overdue"] = False
+            updates["completion_note"] = payload.completion_note or task.completion_note
+            if task.checklist_item_id:
+                store.update_checklist_item(
+                    user.hospital_id,
+                    task.checklist_item_id,
+                    {
+                        "status": ChecklistItemStatus.confirmed.value,
+                        "confirmed_by": user.name,
+                        "confirmed_at": now,
+                        "blocker_reason": None,
+                    },
+                )
+    if payload.priority is not None:
+        updates["priority"] = payload.priority.value
 
-        store.add_audit(
-            actor_id=user.user_id,
-            actor_name=user.name,
-            actor_role=user.role.value,
-            event_type="task_updated",
-            summary=f"Updated '{task.title}' to {task.status.value}",
-            case_id=task.case_id,
-            case_code=task.case_code,
-        )
-        store._save()
-
-    _recompute_case(task.case_id)
-    return task
+    updated = store.update_task(user.hospital_id, task_id, updates)
+    store.add_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="task_updated",
+        summary=f"Updated '{task.title}' to {updated.status.value}",
+        case_id=task.case_id,
+        case_code=task.case_code,
+    )
+    _recompute_case(store, user.hospital_id, task.case_id)
+    return updated
 
 
 @router.post("/tasks/{task_id}/assign", response_model=TaskItem)
@@ -843,61 +899,79 @@ def assign_task(
     task_id: str,
     payload: AssignTaskRequest,
     user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
 ):
     require_task_assignment(user)
-    store = get_store()
-    task = next((t for t in store.db.tasks if t.id == task_id), None)
+    task = store.get_task(user.hospital_id, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
 
-    with store._lock:
-        task.assigned_to = payload.assigned_to
-        task.assigned_to_name = payload.assigned_to_name
-        task.updated_at = utc_now_iso()
-        store.add_audit(
-            actor_id=user.user_id,
-            actor_name=user.name,
-            actor_role=user.role.value,
-            event_type="task_assigned",
-            summary=f"Assigned '{task.title}' to {payload.assigned_to_name}",
-            case_id=task.case_id,
-            case_code=task.case_code,
-        )
-        store._save()
-    return task
+    updated = store.update_task(
+        user.hospital_id,
+        task_id,
+        {
+            "assigned_to": payload.assigned_to,
+            "assigned_to_name": payload.assigned_to_name,
+            "updated_at": utc_now_iso(),
+        },
+    )
+    store.add_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="task_assigned",
+        summary=f"Assigned '{task.title}' to {payload.assigned_to_name}",
+        case_id=task.case_id,
+        case_code=task.case_code,
+    )
+    return updated
 
 
+# ---------- Timeline, Approvals, Audit & Analytics ----------
 @router.get("/cases/{case_id}/timeline")
-def get_case_timeline(case_id: str, user: UserContext = Depends(get_current_user)):
-    store = get_store()
-    case = next((c for c in store.db.cases if c.id == case_id or c.case_code == case_id), None)
+def get_case_timeline(
+    case_id: str,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    case = store.get_case(user.hospital_id, case_id)
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
-    return [a for a in store.db.audit_events if a.case_id == case.id]
+    return store.list_audit_events(user.hospital_id, case.id)
 
 
 @router.get("/approvals")
-def get_approvals_queue(user: UserContext = Depends(get_current_user)):
-    store = get_store()
+def get_approvals_queue(
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    cases = store.list_cases(user.hospital_id)
     ready_cases = [
-        c for c in store.db.cases
+        c
+        for c in cases
         if c.status in (CaseStatus.ready_for_human_review, CaseStatus.review_acknowledged)
     ]
+    all_items = store.list_checklist_items(user.hospital_id)
+    all_reviews = store.list_review_events(user.hospital_id)
+
     queue = []
     for c in ready_cases:
-        items = [i for i in store.db.checklist_items if i.case_id == c.id]
+        items = [i for i in all_items if i.case_id == c.id]
         confirmed = len([i for i in items if i.status == ChecklistItemStatus.confirmed])
-        reviews = [r for r in store.db.review_events if r.case_id == c.id]
-        queue.append({
-            "case": c,
-            "confirmed_count": confirmed,
-            "total_count": len(items),
-            "latest_review": reviews[0] if reviews else None,
-        })
+        reviews = [r for r in all_reviews if r.case_id == c.id]
+        queue.append(
+            {
+                "case": c,
+                "confirmed_count": confirmed,
+                "total_count": len(items),
+                "latest_review": reviews[0] if reviews else None,
+            }
+        )
     return {
-        "waiting_count": len([c for c in store.db.cases if c.status == CaseStatus.ready_for_human_review]),
-        "acknowledged_count": len([c for c in store.db.cases if c.status == CaseStatus.review_acknowledged]),
-        "returned_count": len([r for r in store.db.review_events if r.action == "returned"]),
+        "waiting_count": len([c for c in cases if c.status == CaseStatus.ready_for_human_review]),
+        "acknowledged_count": len([c for c in cases if c.status == CaseStatus.review_acknowledged]),
+        "returned_count": len([r for r in all_reviews if r.action == "returned"]),
         "items": queue,
     }
 
@@ -907,10 +981,10 @@ def create_review_event(
     case_id: str,
     payload: CreateReviewEventRequest,
     user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
 ):
     require_clinician_review(user)
-    store = get_store()
-    case = next((c for c in store.db.cases if c.id == case_id or c.case_code == case_id), None)
+    case = store.get_case(user.hospital_id, case_id)
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
 
@@ -918,55 +992,54 @@ def create_review_event(
         raise HTTPException(status_code=400, detail="A reason is required when returning a packet for follow-up.")
 
     now = utc_now_iso()
-    event = ReviewEvent(
-        id=f"rev-{uuid.uuid4().hex[:8]}",
-        hospital_id=HOSPITAL_ID,
-        case_id=case.id,
-        action=payload.action,
-        reason=payload.reason.strip() if payload.reason else None,
+    event = store.insert_review_event(
+        {
+            "id": str(uuid.uuid4()),
+            "hospital_id": user.hospital_id,
+            "case_id": case.id,
+            "action": payload.action,
+            "reason": payload.reason.strip() if payload.reason else None,
+            "actor_id": user.user_id,
+            "actor_name": user.name,
+            "actor_role": user.role.value,
+            "created_at": now,
+        }
+    )
+
+    if payload.action == "acknowledged":
+        store.update_case_status(user.hospital_id, case.id, CaseStatus.review_acknowledged)
+        summary = f"Clinician review acknowledged for {case.case_code}"
+    else:
+        store.update_case_status(user.hospital_id, case.id, CaseStatus.in_progress)
+        summary = f"Returned {case.case_code} for administrative follow-up: {event.reason}"
+        store.insert_task(
+            {
+                "id": str(uuid.uuid4()),
+                "hospital_id": user.hospital_id,
+                "case_id": case.id,
+                "case_code": case.case_code,
+                "title": f"Follow-up: {(event.reason or '')[:60]}",
+                "department": DepartmentName.coordination.value,
+                "assigned_to_name": case.assigned_coordinator,
+                "priority": "high",
+                "status": TaskStatus.todo.value,
+                "due_at": now,
+                "overdue": False,
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+
+    store.add_audit(
+        hospital_id=user.hospital_id,
         actor_id=user.user_id,
         actor_name=user.name,
-        actor_role=user.role,
-        created_at=now,
+        actor_role=user.role.value,
+        event_type=f"review_{payload.action}",
+        summary=summary,
+        case_id=case.id,
+        case_code=case.case_code,
     )
-    with store._lock:
-        store.db.review_events.insert(0, event)
-        if payload.action == "acknowledged":
-            case.status = CaseStatus.review_acknowledged
-            summary = f"Clinician review acknowledged for {case.case_code}"
-        else:
-            case.status = CaseStatus.in_progress
-            summary = f"Returned {case.case_code} for administrative follow-up: {event.reason}"
-            store.db.tasks.insert(
-                0,
-                TaskItem(
-                    id=f"task-{uuid.uuid4().hex[:8]}",
-                    hospital_id=HOSPITAL_ID,
-                    case_id=case.id,
-                    case_code=case.case_code,
-                    title=f"Follow-up: {event.reason[:60]}",
-                    department=DepartmentName.coordination,
-                    assigned_to="demo-coord-01",
-                    assigned_to_name=case.assigned_coordinator,
-                    priority=TaskPriority.high,
-                    status=TaskStatus.todo,
-                    due_at=now,
-                    overdue=False,
-                    created_at=now,
-                    updated_at=now,
-                ),
-            )
-        case.updated_at = now
-        store.add_audit(
-            actor_id=user.user_id,
-            actor_name=user.name,
-            actor_role=user.role.value,
-            event_type=f"review_{payload.action}",
-            summary=summary,
-            case_id=case.id,
-            case_code=case.case_code,
-        )
-        store._save()
     return event
 
 
@@ -976,9 +1049,9 @@ def list_audit_events(
     actor: Optional[str] = Query(default=None),
     event_type: Optional[str] = Query(default=None),
     user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
 ):
-    store = get_store()
-    events = store.db.audit_events
+    events = store.list_audit_events(user.hospital_id)
     if case_code and case_code.strip():
         needle = case_code.strip().lower()
         events = [e for e in events if e.case_code and needle in e.case_code.lower()]
@@ -995,142 +1068,177 @@ def list_audit_events(
 def get_analytics_summary(
     range_days: str = Query(default="7d", pattern="^(today|7d|30d)$"),
     user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
 ):
-    store = get_store()
-    cases = store.db.cases
-    tasks = store.db.tasks
+    cases = store.list_cases(user.hospital_id)
+    tasks = store.list_tasks(user.hospital_id)
+    items = store.list_checklist_items(user.hospital_id)
+
+    now = datetime.now(timezone.utc)
+    if range_days == "today":
+        cutoff = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    elif range_days == "7d":
+        cutoff = now - timedelta(days=7)
+    else:
+        cutoff = now - timedelta(days=30)
+
+    def _in_range(iso_ts: str) -> bool:
+        try:
+            return datetime.fromisoformat(iso_ts.replace("Z", "+00:00")) >= cutoff
+        except Exception:
+            return True
+
+    scoped_cases = [c for c in cases if _in_range(c.created_at)]
     ready_or_ack = [
-        c for c in cases
+        c
+        for c in scoped_cases
         if c.status in (CaseStatus.ready_for_human_review, CaseStatus.review_acknowledged)
     ]
     open_blockers = [
-        i for i in store.db.checklist_items
+        i
+        for i in items
         if i.status in (ChecklistItemStatus.blocked, ChecklistItemStatus.needs_confirmation, ChecklistItemStatus.not_found)
     ]
-    dept_blockers = []
-    mult = 1 if range_days == "today" else (2 if range_days == "7d" else 4)
-    for dept in (DepartmentName.nursing, DepartmentName.billing, DepartmentName.pharmacy, DepartmentName.coordination):
-        count = len([i for i in open_blockers if i.owner_department == dept])
-        dept_blockers.append({"department": dept.value, "blockers": count * mult})
 
-    if range_days == "today":
-        movement = [
-            {"day": "8a", "count": 1},
-            {"day": "10a", "count": 2},
-            {"day": "12p", "count": 2},
-            {"day": "2p", "count": len(cases)},
-        ]
-        cases_opened = len(cases)
-        moved = len(ready_or_ack)
-        median_min = 16
-    elif range_days == "7d":
-        movement = [
-            {"day": "Mon", "count": 2},
-            {"day": "Tue", "count": 3},
-            {"day": "Wed", "count": 2},
-            {"day": "Thu", "count": 4},
-            {"day": "Fri", "count": 5},
-            {"day": "Sat", "count": 3},
-            {"day": "Sun", "count": len(cases)},
-        ]
-        cases_opened = len(cases) + 12
-        moved = len(ready_or_ack) + 8
-        median_min = 18
-    else:
-        movement = [
-            {"day": "Wk 1", "count": 9},
-            {"day": "Wk 2", "count": 12},
-            {"day": "Wk 3", "count": 14},
-            {"day": "Wk 4", "count": len(cases) + 7},
-        ]
-        cases_opened = len(cases) + 36
-        moved = len(ready_or_ack) + 26
-        median_min = 21
+    dept_blockers = []
+    for dept in (DepartmentName.nursing, DepartmentName.billing, DepartmentName.pharmacy, DepartmentName.coordination):
+        dept_blockers.append(
+            {
+                "department": dept.value,
+                "blockers": len([i for i in open_blockers if i.owner_department == dept]),
+            }
+        )
+
+    movement_by_day = []
+    if scoped_cases:
+        counts: dict[str, int] = {}
+        for c in scoped_cases:
+            d = c.created_at[:10]
+            counts[d] = counts.get(d, 0) + 1
+        movement_by_day = [{"day": k[5:], "count": v} for k, v in sorted(counts.items())]
+
+    median_min: Optional[int] = None
+    if ready_or_ack:
+        durations = []
+        for c in ready_or_ack:
+            try:
+                start = datetime.fromisoformat(c.created_at.replace("Z", "+00:00"))
+                end = datetime.fromisoformat(c.updated_at.replace("Z", "+00:00"))
+                durations.append(max(1, int((end - start).total_seconds() // 60)))
+            except Exception:
+                pass
+        if durations:
+            durations.sort()
+            median_min = durations[len(durations) // 2]
 
     return {
-        "is_synthetic": True,
         "range_days": range_days,
-        "cases_opened": cases_opened,
-        "moved_to_review": moved,
+        "cases_opened": len(scoped_cases),
+        "moved_to_review": len(ready_or_ack),
         "median_checklist_minutes": median_min,
-        "open_blockers": len(open_blockers) * mult,
+        "open_blockers": len(open_blockers),
         "blockers_by_department": dept_blockers,
-        "movement_by_day": movement,
+        "movement_by_day": movement_by_day,
         "task_aging": [
-            {"bucket": "< 2h", "count": len([t for t in tasks if t.status != TaskStatus.done and not t.overdue])},
+            {"bucket": "Open", "count": len([t for t in tasks if t.status != TaskStatus.done and not t.overdue])},
             {"bucket": "Overdue", "count": len([t for t in tasks if t.status != TaskStatus.done and t.overdue])},
             {"bucket": "Done", "count": len([t for t in tasks if t.status == TaskStatus.done])},
         ],
     }
 
 
+# ---------- Settings, Hospital Profile, Team & Invitations ----------
+@router.get("/settings/hospital", response_model=HospitalProfile)
+def get_hospital_profile(
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    return store.get_hospital(user.hospital_id)
+
+
+@router.patch("/settings/hospital", response_model=HospitalProfile)
+def update_hospital_profile(
+    payload: HospitalProfileUpdateRequest,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    require_admin(user, "update hospital profile")
+    updated = store.update_hospital(user.hospital_id, payload.model_dump())
+    store.add_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="hospital_updated",
+        summary=f"Updated hospital profile '{updated.name}'",
+    )
+    return updated
+
+
 @router.get("/settings/checklist-rules", response_model=List[ChecklistRule])
-def get_checklist_rules(user: UserContext = Depends(get_current_user)):
-    store = get_store()
-    return sorted(store.db.rules, key=lambda r: r.sort_order)
+def get_checklist_rules(
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    return store.list_rules(user.hospital_id)
 
 
 @router.patch("/settings/checklist-rules", response_model=ChecklistRule)
 def update_checklist_rule(
     payload: UpdateChecklistRuleRequest,
     user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
 ):
     require_admin(user, "update checklist rules")
-    store = get_store()
-    with store._lock:
-        if payload.id:
-            rule = next((r for r in store.db.rules if r.id == payload.id), None)
-            if not rule:
-                raise HTTPException(status_code=404, detail="Rule not found")
-            if payload.title is not None:
-                rule.title = payload.title
-            if payload.description is not None:
-                rule.description = payload.description
-            if payload.requirement_type is not None:
-                rule.requirement_type = payload.requirement_type
-            if payload.owner_department is not None:
-                rule.owner_department = payload.owner_department
-            if payload.required is not None:
-                rule.required = payload.required
-            if payload.human_confirmation_required is not None:
-                rule.human_confirmation_required = payload.human_confirmation_required
-            if payload.active is not None:
-                rule.active = payload.active
-            if payload.sort_order is not None:
-                rule.sort_order = payload.sort_order
-            summary = f"Updated checklist rule '{rule.title}'"
-        else:
-            rule = ChecklistRule(
-                id=f"rule-{uuid.uuid4().hex[:6]}",
-                hospital_id=HOSPITAL_ID,
-                title=payload.title or "New administrative requirement",
-                description=payload.description or "Hospital-configured administrative rule.",
-                requirement_type=payload.requirement_type or "document_present",
-                document_type=payload.document_type,
-                owner_department=payload.owner_department or DepartmentName.coordination,
-                required=payload.required if payload.required is not None else True,
-                human_confirmation_required=payload.human_confirmation_required if payload.human_confirmation_required is not None else True,
-                active=payload.active if payload.active is not None else True,
-                sort_order=payload.sort_order or (len(store.db.rules) + 1),
-            )
-            store.db.rules.append(rule)
-            summary = f"Created checklist rule '{rule.title}'"
-
-        store.add_audit(
-            actor_id=user.user_id,
-            actor_name=user.name,
-            actor_role=user.role.value,
-            event_type="rule_changed",
-            summary=summary,
+    if payload.id:
+        updates = {}
+        for field in ("title", "description", "requirement_type", "required", "human_confirmation_required", "active", "sort_order"):
+            val = getattr(payload, field)
+            if val is not None:
+                updates[field] = val
+        if payload.owner_department is not None:
+            updates["owner_department"] = payload.owner_department.value
+        if payload.document_type is not None:
+            updates["document_type"] = payload.document_type.value
+        rule = store.upsert_rule(user.hospital_id, payload.id, updates)
+        summary = f"Updated checklist rule '{rule.title}'"
+    else:
+        existing = store.list_rules(user.hospital_id)
+        rule = store.upsert_rule(
+            user.hospital_id,
+            None,
+            {
+                "id": str(uuid.uuid4()),
+                "title": payload.title or "New administrative requirement",
+                "description": payload.description or "Hospital-configured administrative rule.",
+                "requirement_type": payload.requirement_type or "document_present",
+                "document_type": payload.document_type.value if payload.document_type else None,
+                "owner_department": (payload.owner_department or DepartmentName.coordination).value,
+                "required": payload.required if payload.required is not None else True,
+                "human_confirmation_required": payload.human_confirmation_required if payload.human_confirmation_required is not None else True,
+                "active": payload.active if payload.active is not None else True,
+                "sort_order": payload.sort_order or (len(existing) + 1),
+            },
         )
-        store._save()
-        return rule
+        summary = f"Created checklist rule '{rule.title}'"
+
+    store.add_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="rule_changed",
+        summary=summary,
+    )
+    return rule
 
 
 @router.get("/settings/team")
-def get_team_members(user: UserContext = Depends(get_current_user)):
-    store = get_store()
-    return store.db.members
+def get_team_members(
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    return store.list_members(user.hospital_id)
 
 
 @router.patch("/settings/team/{member_id}")
@@ -1138,35 +1246,93 @@ def update_member_role(
     member_id: str,
     payload: UpdateMemberRoleRequest,
     user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
 ):
     require_admin(user, "modify team roles")
-    store = get_store()
-    member = next((m for m in store.db.members if m.id == member_id), None)
-    if not member:
+    members = store.list_members(user.hospital_id)
+    target = next((m for m in members if m.id == member_id), None)
+    if not target:
         raise HTTPException(status_code=404, detail="Team member not found")
-    with store._lock:
-        old_role = member.role.value
-        member.role = payload.role
-        if payload.department:
-            member.department = payload.department
-        store.add_audit(
-            actor_id=user.user_id,
-            actor_name=user.name,
-            actor_role=user.role.value,
-            event_type="role_changed",
-            summary=f"Changed {member.name} role from {old_role} to {payload.role.value}",
-        )
-        store._save()
-    return member
+
+    updates = {}
+    if payload.role is not None:
+        updates["role"] = payload.role.value
+    if payload.department is not None:
+        updates["department"] = payload.department.value
+    if payload.status is not None:
+        if target.user_id == user.user_id and payload.status == "disabled":
+            raise HTTPException(status_code=400, detail="Administrators cannot disable their own active membership.")
+        updates["status"] = payload.status
+
+    updated = store.update_member(user.hospital_id, member_id, updates)
+    store.add_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="membership_updated",
+        summary=f"Updated {target.name} membership ({updates})",
+    )
+    return updated
 
 
+@router.get("/settings/invitations", response_model=List[InvitationItem])
+def list_invitations(
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    require_admin(user, "view invitations")
+    return store.list_hospital_invitations(user.hospital_id)
+
+
+@router.post("/settings/invitations", response_model=InvitationItem, status_code=status.HTTP_201_CREATED)
+def create_invitation(
+    payload: CreateInvitationRequest,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    require_admin(user, "invite team members")
+    inv = store.create_invitation(
+        hospital_id=user.hospital_id,
+        invited_by=user.user_id,
+        invited_by_name=user.name,
+        email=payload.email,
+        role=payload.role,
+        department=payload.department,
+    )
+    store.add_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="invitation_sent",
+        summary=f"Invited {inv.email} as {inv.role.value} ({inv.department.value})",
+    )
+    return inv
+
+
+@router.post("/settings/invitations/{invitation_id}/revoke")
+def revoke_invitation(
+    invitation_id: str,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    require_admin(user, "revoke invitations")
+    store.revoke_invitation(user.hospital_id, invitation_id)
+    return {"status": "revoked"}
+
+
+# ---------- AI Assist ----------
 @router.post("/ai/assist")
-def ai_assist(payload: AIAssistRequest, user: UserContext = Depends(get_current_user)):
-    store = get_store()
+def ai_assist(
+    payload: AIAssistRequest,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
     case = None
     items: List[CaseChecklistItem] = []
     if payload.case_id:
-        case = next((c for c in store.db.cases if c.id == payload.case_id or c.case_code == payload.case_id), None)
+        case = store.get_case(user.hospital_id, payload.case_id)
         if case:
-            items = [i for i in store.db.checklist_items if i.case_id == case.id]
+            items = store.list_checklist_items(user.hospital_id, case.id)
     return run_ai_assist(payload.prompt, case, items)

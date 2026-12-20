@@ -11,7 +11,9 @@ import {
   Clock,
   FolderKanban,
   FolderPlus,
+  Settings,
   Sparkles,
+  UserPlus,
 } from "lucide-react";
 import {
   Bar,
@@ -23,7 +25,7 @@ import {
   YAxis,
 } from "recharts";
 import { useRole } from "@/components/providers/role-provider";
-import { Card, SkeletonBlock, StatusChip } from "@/components/ui/primitives";
+import { Card, EmptyState, SkeletonBlock, StatusChip } from "@/components/ui/primitives";
 import { apiFetch } from "@/lib/api/client";
 import type { AuditEvent, DischargeCase, TaskItem } from "@/types/wardrelay";
 
@@ -64,8 +66,9 @@ export default function DashboardPage() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!user) return;
     let active = true;
-    apiFetch<DashboardSummary>(`/api/v1/dashboard/summary?range_days=${range}`, {}, role)
+    apiFetch<DashboardSummary>(`/api/v1/dashboard/summary?range_days=${range}`)
       .then((res) => {
         if (active) {
           setData(res);
@@ -81,21 +84,20 @@ export default function DashboardPage() {
     return () => {
       active = false;
     };
-  }, [range, role]);
+  }, [range, user]);
 
-  const firstName = user.name.split(" ")[0];
+  const firstName = (user?.name || "Team").split(" ")[0];
   const greeting = getGreeting();
 
   return (
     <div className="space-y-6">
-      {/* Greeting & controls */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-[#192F36]">
             {greeting}, {firstName}
           </h1>
           <p className="text-xs text-[#718389] mt-0.5">
-            {user.hospital_name} | 4 departments active | {data?.range_label || "Synthetic Demo Workspace"}
+            {user?.hospital_name} | {data?.range_label || "Live workspace"}
           </p>
           <div className="mt-3 inline-flex items-center gap-1 rounded-full bg-white border border-[#E3ECE9] p-1">
             {(
@@ -110,9 +112,7 @@ export default function DashboardPage() {
                 type="button"
                 onClick={() => setRange(tab.id)}
                 className={`rounded-full px-3.5 py-1 text-xs font-medium transition-all duration-150 ${
-                  range === tab.id
-                    ? "bg-[#192F36] text-white shadow-xs"
-                    : "text-[#718389] hover:text-[#192F36]"
+                  range === tab.id ? "bg-[#192F36] text-white shadow-xs" : "text-[#718389] hover:text-[#192F36]"
                 }`}
               >
                 {tab.label}
@@ -121,7 +121,7 @@ export default function DashboardPage() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        {(role === "administrator" || role === "ward_coordinator") && (
           <Link
             href="/app/cases/new"
             className="inline-flex items-center gap-2 rounded-xl bg-[#147D78] hover:bg-[#105F5B] px-4 py-2.5 text-sm font-medium text-white transition-colors min-h-[44px]"
@@ -129,12 +129,12 @@ export default function DashboardPage() {
             <FolderPlus className="h-4 w-4" />
             <span>New case</span>
           </Link>
-        </div>
+        )}
       </div>
 
       {error && (
         <Card className="p-4 border-red-200 bg-red-50 text-sm text-red-800 flex items-center justify-between">
-          <span>{error} — Verify the backend API is reachable.</span>
+          <span>{error}</span>
           <button
             type="button"
             onClick={() => setRange(range)}
@@ -162,13 +162,11 @@ export default function DashboardPage() {
                   <FolderKanban className="h-3.5 w-3.5 text-[#147D78]" />
                   <span>Active cases</span>
                 </span>
-                <ArrowUpRight className="h-4 w-4 group-hover:text-[#147D78] transition-colors" />
+                <ArrowUpRight className="h-4 w-4 group-hover:text-[#147D78]" />
               </div>
               <div className="mt-3 flex items-baseline justify-between gap-2">
-                <span className="text-3xl font-semibold text-[#192F36]">
-                  {data.kpis.active_cases}
-                </span>
-                <span className="text-[11px] font-medium text-emerald-700">{data.range_label}</span>
+                <span className="text-3xl font-semibold text-[#192F36]">{data.kpis.active_cases}</span>
+                <span className="text-[11px] font-medium text-[#718389]">{data.range_label}</span>
               </div>
             </Card>
           </Link>
@@ -180,7 +178,7 @@ export default function DashboardPage() {
                   <AlertCircle className="h-3.5 w-3.5 text-red-600" />
                   <span>Blocked cases</span>
                 </span>
-                <ArrowUpRight className="h-4 w-4 group-hover:text-[#147D78] transition-colors" />
+                <ArrowUpRight className="h-4 w-4 group-hover:text-[#147D78]" />
               </div>
               <div className="mt-3 flex items-baseline justify-between gap-2">
                 <span className="text-3xl font-semibold text-[#192F36]">{data.kpis.blocked}</span>
@@ -196,12 +194,10 @@ export default function DashboardPage() {
                   <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
                   <span>Ready for Human Review</span>
                 </span>
-                <ArrowUpRight className="h-4 w-4 group-hover:text-[#147D78] transition-colors" />
+                <ArrowUpRight className="h-4 w-4 group-hover:text-[#147D78]" />
               </div>
               <div className="mt-3 flex items-baseline justify-between gap-2">
-                <span className="text-3xl font-semibold text-[#192F36]">
-                  {data.kpis.ready_for_human_review}
-                </span>
+                <span className="text-3xl font-semibold text-[#192F36]">{data.kpis.ready_for_human_review}</span>
                 <span className="text-[11px] font-medium text-[#147D78]">Clinician queue</span>
               </div>
             </Card>
@@ -214,12 +210,10 @@ export default function DashboardPage() {
                   <Clock className="h-3.5 w-3.5 text-amber-600" />
                   <span>Overdue tasks</span>
                 </span>
-                <ArrowUpRight className="h-4 w-4 group-hover:text-[#147D78] transition-colors" />
+                <ArrowUpRight className="h-4 w-4 group-hover:text-[#147D78]" />
               </div>
               <div className="mt-3 flex items-baseline justify-between gap-2">
-                <span className="text-3xl font-semibold text-[#192F36]">
-                  {data.kpis.overdue_tasks}
-                </span>
+                <span className="text-3xl font-semibold text-[#192F36]">{data.kpis.overdue_tasks}</span>
                 <span className="text-[11px] font-medium text-amber-700">Department follow-up</span>
               </div>
             </Card>
@@ -227,33 +221,38 @@ export default function DashboardPage() {
         </div>
       )}
 
-      {/* Middle row: Readiness activity chart + Insight & Needs attention */}
+      {/* Middle row */}
       {!loading && data && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <Card className="lg:col-span-8 p-5">
             <div className="flex items-center justify-between mb-4">
               <div>
                 <h2 className="text-base font-semibold text-[#192F36]">Readiness activity</h2>
-                <p className="text-xs text-[#718389]">
-                  {data.range_label} • Synthetic operational counts
+                <p className="text-xs text-[#718389]">{data.range_label} • Live workspace counts</p>
+              </div>
+            </div>
+            {data.activity_series.length === 0 ? (
+              <div className="h-60 flex flex-col items-center justify-center rounded-xl border border-dashed border-[#E3ECE9] bg-[#F4F7F6]/60 p-6 text-center">
+                <p className="text-sm font-medium text-[#192F36]">No readiness activity yet</p>
+                <p className="text-xs text-[#718389] mt-1 max-w-sm">
+                  Activity will appear here once your team creates discharge cases and updates
+                  checklist items.
                 </p>
               </div>
-              <span className="rounded-full bg-[#F0F8F5] px-2.5 py-1 text-[11px] font-medium text-[#105F5B]">
-                Demo dataset
-              </span>
-            </div>
-            <div className="h-60 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={data.activity_series}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#E3ECE9" vertical={false} />
-                  <XAxis dataKey="day" tick={{ fill: "#718389", fontSize: 12 }} axisLine={false} tickLine={false} />
-                  <YAxis tick={{ fill: "#718389", fontSize: 12 }} axisLine={false} tickLine={false} />
-                  <Tooltip />
-                  <Bar dataKey="moved" name="Moved to review" fill="#147D78" radius={[8, 8, 0, 0]} />
-                  <Bar dataKey="blocked" name="Blocked" fill="#D9E8E4" radius={[8, 8, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
+            ) : (
+              <div className="h-60 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={data.activity_series}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#E3ECE9" vertical={false} />
+                    <XAxis dataKey="day" tick={{ fill: "#718389", fontSize: 12 }} axisLine={false} tickLine={false} />
+                    <YAxis allowDecimals={false} tick={{ fill: "#718389", fontSize: 12 }} axisLine={false} tickLine={false} />
+                    <Tooltip />
+                    <Bar dataKey="moved" name="Moved to review" fill="#147D78" radius={[8, 8, 0, 0]} />
+                    <Bar dataKey="blocked" name="Blocked" fill="#D9E8E4" radius={[8, 8, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            )}
           </Card>
 
           <div className="lg:col-span-4 flex flex-col gap-4">
@@ -270,7 +269,7 @@ export default function DashboardPage() {
                 onClick={() => setCopilotOpen(true)}
                 className="mt-3 text-xs font-semibold text-[#147D78] hover:text-[#105F5B]"
               >
-                Ask Copilot about blockers →
+                Open AI Copilot →
               </button>
             </Card>
 
@@ -279,11 +278,11 @@ export default function DashboardPage() {
               <div className="mt-3 space-y-2.5">
                 <Link
                   href="/app/tasks"
-                  className="flex items-center justify-between rounded-xl border border-[#E3ECE9] p-3 hover:bg-[#F4F7F6] transition-colors"
+                  className="flex items-center justify-between rounded-xl border border-[#E3ECE9] p-3 hover:bg-[#F4F7F6]"
                 >
                   <div className="flex items-center gap-2.5">
                     <Clock className="h-4 w-4 text-red-600" />
-                    <span className="text-sm font-medium text-red-800">
+                    <span className="text-sm font-medium text-[#192F36]">
                       {data.needs_attention.overdue_tasks} tasks overdue
                     </span>
                   </div>
@@ -292,7 +291,7 @@ export default function DashboardPage() {
 
                 <Link
                   href="/app/documents"
-                  className="flex items-center justify-between rounded-xl border border-[#E3ECE9] p-3 hover:bg-[#F4F7F6] transition-colors"
+                  className="flex items-center justify-between rounded-xl border border-[#E3ECE9] p-3 hover:bg-[#F4F7F6]"
                 >
                   <div className="flex items-center gap-2.5">
                     <AlertCircle className="h-4 w-4 text-amber-600" />
@@ -308,66 +307,94 @@ export default function DashboardPage() {
         </div>
       )}
 
-      {/* Recent discharge cases + Department workload */}
+      {/* Recent cases + Department workload */}
       {!loading && data && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <Card className="lg:col-span-8 p-5">
-            <div className="flex items-center justify-between mb-4">
-              <div>
-                <h2 className="text-base font-semibold text-[#192F36]">Recent discharge cases</h2>
-                <p className="text-xs text-[#718389]">Latest activity across departments</p>
-              </div>
-              <Link
-                href="/app/cases"
-                className="text-xs font-semibold text-[#147D78] hover:text-[#105F5B]"
-              >
-                View all cases
-              </Link>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-sm">
-                <thead>
-                  <tr className="border-b border-[#E3ECE9] text-[11px] font-semibold uppercase tracking-wider text-[#718389]">
-                    <th className="pb-2.5 pr-4">Case / Synthetic Patient</th>
-                    <th className="pb-2.5 pr-4">Ward</th>
-                    <th className="pb-2.5 pr-4">Coordinator</th>
-                    <th className="pb-2.5">Status</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#E3ECE9]">
-                  {data.recent_cases.map((c) => (
-                    <tr
-                      key={c.id}
-                      onClick={() => router.push(`/app/cases/${c.case_code}`)}
-                      className="cursor-pointer hover:bg-[#F0F8F5]/60 transition-colors"
+          <div className="lg:col-span-8">
+            {data.recent_cases.length === 0 ? (
+              <EmptyState
+                title="No cases yet"
+                description="Create your first discharge case to begin coordinating administrative readiness across departments."
+                action={
+                  <>
+                    <Link
+                      href="/app/cases/new"
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[#147D78] hover:bg-[#105F5B] px-4 py-2 text-xs font-semibold text-white"
                     >
-                      <td className="py-3 pr-4">
-                        <span className="font-semibold text-[#192F36]">{c.case_code}</span>{" "}
-                        <span className="text-[#718389]">{c.patient_display_name}</span>
-                      </td>
-                      <td className="py-3 pr-4 text-[#718389]">
-                        {c.ward} / {c.bed}
-                      </td>
-                      <td className="py-3 pr-4 text-[#192F36]">{c.assigned_coordinator}</td>
-                      <td className="py-3">
-                        <StatusChip status={c.status} />
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </Card>
+                      <FolderPlus className="h-3.5 w-3.5" />
+                      <span>Create your first case</span>
+                    </Link>
+                    <Link
+                      href="/app/settings"
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[#E3ECE9] bg-white hover:bg-[#F4F7F6] px-4 py-2 text-xs font-semibold text-[#192F36]"
+                    >
+                      <Settings className="h-3.5 w-3.5" />
+                      <span>Configure checklist rules</span>
+                    </Link>
+                    <Link
+                      href="/app/settings"
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[#E3ECE9] bg-white hover:bg-[#F4F7F6] px-4 py-2 text-xs font-semibold text-[#192F36]"
+                    >
+                      <UserPlus className="h-3.5 w-3.5" />
+                      <span>Invite your team</span>
+                    </Link>
+                  </>
+                }
+              />
+            ) : (
+              <Card className="p-5">
+                <div className="flex items-center justify-between mb-4">
+                  <div>
+                    <h2 className="text-base font-semibold text-[#192F36]">Recent discharge cases</h2>
+                    <p className="text-xs text-[#718389]">Latest activity across departments</p>
+                  </div>
+                  <Link href="/app/cases" className="text-xs font-semibold text-[#147D78]">
+                    View all cases
+                  </Link>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-sm">
+                    <thead>
+                      <tr className="border-b border-[#E3ECE9] text-[11px] font-semibold uppercase tracking-wider text-[#718389]">
+                        <th className="pb-2.5 pr-4">Case / Patient</th>
+                        <th className="pb-2.5 pr-4">Ward</th>
+                        <th className="pb-2.5 pr-4">Coordinator</th>
+                        <th className="pb-2.5">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#E3ECE9]">
+                      {data.recent_cases.map((c) => (
+                        <tr
+                          key={c.id}
+                          onClick={() => router.push(`/app/cases/${c.case_code}`)}
+                          className="cursor-pointer hover:bg-[#F0F8F5]/60"
+                        >
+                          <td className="py-3 pr-4">
+                            <span className="font-semibold text-[#192F36]">{c.case_code}</span>{" "}
+                            <span className="text-[#718389]">{c.patient_display_name}</span>
+                          </td>
+                          <td className="py-3 pr-4 text-[#718389]">
+                            {c.ward} / {c.bed}
+                          </td>
+                          <td className="py-3 pr-4 text-[#192F36]">{c.assigned_coordinator}</td>
+                          <td className="py-3">
+                            <StatusChip status={c.status} />
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </Card>
+            )}
+          </div>
 
           <Card className="lg:col-span-4 p-5">
             <h2 className="text-base font-semibold text-[#192F36]">Department workload</h2>
-            <p className="text-xs text-[#718389] mb-4">
-              Open vs total tasks ({data.range_label})
-            </p>
+            <p className="text-xs text-[#718389] mb-4">Open vs total tasks ({data.range_label})</p>
             <div className="space-y-4">
               {data.department_workload.map((d) => {
                 const pct = d.total > 0 ? Math.round((d.open / d.total) * 100) : 0;
-                const isHigh = d.open >= 2;
                 return (
                   <div key={d.department}>
                     <div className="flex items-center justify-between text-xs font-medium mb-1.5">
@@ -378,10 +405,8 @@ export default function DashboardPage() {
                     </div>
                     <div className="h-2 w-full rounded-full bg-[#E7F4F0] overflow-hidden">
                       <div
-                        className={`h-full rounded-full transition-all duration-300 ${
-                          isHigh ? "bg-amber-600" : "bg-[#147D78]"
-                        }`}
-                        style={{ width: `${Math.max(pct, 8)}%` }}
+                        className="h-full rounded-full bg-[#147D78] transition-all duration-300"
+                        style={{ width: `${pct}%` }}
                       />
                     </div>
                   </div>
@@ -392,7 +417,7 @@ export default function DashboardPage() {
         </div>
       )}
 
-      {/* Bottom row: Upcoming tasks + Recent updates */}
+      {/* Bottom row */}
       {!loading && data && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <Card className="lg:col-span-6 p-5">
@@ -402,19 +427,25 @@ export default function DashboardPage() {
                 Open board →
               </Link>
             </div>
-            <div className="divide-y divide-[#E3ECE9]">
-              {data.upcoming_tasks.map((t) => (
-                <div key={t.id} className="py-2.5 flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="text-sm font-medium text-[#192F36] truncate">{t.title}</div>
-                    <div className="text-xs text-[#718389]">
-                      {t.case_code} • {t.department} • {t.assigned_to_name || "Unassigned"}
+            {data.upcoming_tasks.length === 0 ? (
+              <p className="text-xs text-[#718389] py-4">
+                No pending tasks. Tasks assigned to your department will appear here.
+              </p>
+            ) : (
+              <div className="divide-y divide-[#E3ECE9]">
+                {data.upcoming_tasks.map((t) => (
+                  <div key={t.id} className="py-2.5 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium text-[#192F36] truncate">{t.title}</div>
+                      <div className="text-xs text-[#718389]">
+                        {t.case_code} • {t.department} • {t.assigned_to_name || "Unassigned"}
+                      </div>
                     </div>
+                    <StatusChip status={t.overdue ? "overdue" : t.priority} />
                   </div>
-                  <StatusChip status={t.overdue ? "overdue" : t.priority} />
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </Card>
 
           <Card className="lg:col-span-6 p-5">
@@ -424,27 +455,28 @@ export default function DashboardPage() {
                 Audit log →
               </Link>
             </div>
-            <ul className="space-y-2.5">
-              {data.recent_updates.map((ev) => (
-                <li key={ev.id} className="flex items-start justify-between gap-2 text-xs">
-                  <div className="flex items-start gap-2">
-                    <Activity className="h-3.5 w-3.5 text-[#147D78] mt-0.5 shrink-0" />
-                    <div>
-                      <span className="font-semibold text-[#192F36]">{ev.actor_name}</span>{" "}
-                      <span className="text-[#718389]">{ev.summary}</span>
+            {data.recent_updates.length === 0 ? (
+              <p className="text-xs text-[#718389] py-4">No workspace activity recorded yet.</p>
+            ) : (
+              <ul className="space-y-2.5">
+                {data.recent_updates.map((ev) => (
+                  <li key={ev.id} className="flex items-start justify-between gap-2 text-xs">
+                    <div className="flex items-start gap-2">
+                      <Activity className="h-3.5 w-3.5 text-[#147D78] mt-0.5 shrink-0" />
+                      <div>
+                        <span className="font-semibold text-[#192F36]">{ev.actor_name}</span>{" "}
+                        <span className="text-[#718389]">{ev.summary}</span>
+                      </div>
                     </div>
-                  </div>
-                  {ev.case_code && (
-                    <Link
-                      href={`/app/cases/${ev.case_code}`}
-                      className="font-semibold text-[#147D78] shrink-0"
-                    >
-                      {ev.case_code}
-                    </Link>
-                  )}
-                </li>
-              ))}
-            </ul>
+                    {ev.case_code && (
+                      <Link href={`/app/cases/${ev.case_code}`} className="font-semibold text-[#147D78] shrink-0">
+                        {ev.case_code}
+                      </Link>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
           </Card>
         </div>
       )}

@@ -7,8 +7,8 @@ settings = get_settings()
 
 app = FastAPI(
     title="WardRelay AI API",
-    version="0.1.0",
-    description="Administrative discharge-readiness and task-coordination API (synthetic demo data only).",
+    version="1.0.0",
+    description="Administrative discharge-readiness and task-coordination API.",
 )
 
 app.add_middleware(
@@ -29,8 +29,6 @@ def root():
 def health_check():
     return {
         "status": "ok",
-        "demo_mode": settings.demo_mode,
-        "mock_ai": settings.mock_ai or not settings.gemini_configured,
         "gemini_configured": settings.gemini_configured,
         "supabase_configured": settings.supabase_configured,
     }

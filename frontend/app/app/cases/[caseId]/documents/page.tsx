@@ -3,11 +3,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { AlertTriangle, FileText, PackagePlus, Sparkles, UploadCloud } from "lucide-react";
+import { AlertTriangle, FileText, Sparkles, Trash2, UploadCloud } from "lucide-react";
 import { useRole } from "@/components/providers/role-provider";
 import {
   Breadcrumbs,
   Card,
+  EmptyState,
   PageHeader,
   SkeletonBlock,
   StatusChip,
@@ -28,7 +29,7 @@ export default function CaseDocumentsPage() {
   const [extractingId, setExtractingId] = useState<string | null>(null);
 
   const load = () => {
-    apiFetch<CaseDocument[]>(`/api/v1/cases/${caseId}/documents`, {}, role)
+    apiFetch<CaseDocument[]>(`/api/v1/cases/${caseId}/documents`)
       .then((res) => setDocs(res))
       .catch((err) => toast(err instanceof Error ? err.message : "Failed to load documents", "error"))
       .finally(() => setLoading(false));
@@ -37,7 +38,7 @@ export default function CaseDocumentsPage() {
   useEffect(() => {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [caseId, role]);
+  }, [caseId]);
 
   const handleFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -50,11 +51,10 @@ export default function CaseDocumentsPage() {
         }
         const formData = new FormData();
         formData.append("file", file);
-        const created = await apiFetch<CaseDocument>(
-          `/api/v1/cases/${caseId}/documents`,
-          { method: "POST", body: formData },
-          role
-        );
+        const created = await apiFetch<CaseDocument>(`/api/v1/cases/${caseId}/documents`, {
+          method: "POST",
+          body: formData,
+        });
         if (created.is_duplicate) {
           toast(
             `Uploaded ${created.filename} — flagged as probable duplicate of ${created.duplicate_of_filename}.`,
@@ -73,32 +73,10 @@ export default function CaseDocumentsPage() {
     }
   };
 
-  const handleDemoPack = async () => {
-    setUploading(true);
-    try {
-      const res = await apiFetch<{ added_count: number }>(
-        `/api/v1/cases/${caseId}/documents/demo-pack`,
-        { method: "POST" },
-        role
-      );
-      toast(
-        res.added_count > 0
-          ? `Added ${res.added_count} synthetic demo document(s).`
-          : "Demo document pack already attached to this case.",
-        "success"
-      );
-      load();
-    } catch (err) {
-      toast(err instanceof Error ? err.message : "Failed to load demo pack", "error");
-    } finally {
-      setUploading(false);
-    }
-  };
-
   const handleExtract = async (docId: string) => {
     setExtractingId(docId);
     try {
-      await apiFetch(`/api/v1/documents/${docId}/extract`, { method: "POST" }, role);
+      await apiFetch(`/api/v1/documents/${docId}/extract`, { method: "POST" });
       toast("AI extraction complete — please review and confirm extracted fields.", "success");
       router.push(`/app/documents/${docId}/review`);
     } catch (err) {
@@ -108,6 +86,18 @@ export default function CaseDocumentsPage() {
       setExtractingId(null);
     }
   };
+
+  const handleDelete = async (docId: string, filename: string) => {
+    try {
+      await apiFetch(`/api/v1/documents/${docId}`, { method: "DELETE" });
+      toast(`Deleted ${filename}.`, "info");
+      load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Could not delete document", "error");
+    }
+  };
+
+  const canDelete = role === "administrator" || role === "ward_coordinator";
 
   return (
     <div className="space-y-6">
@@ -122,32 +112,20 @@ export default function CaseDocumentsPage() {
 
       <PageHeader
         title="Documents"
-        subtitle="Upload supporting synthetic documents and keep the original source attached."
+        subtitle="Upload supporting case documents to private hospital storage."
         actions={
-          <>
-            <button
-              type="button"
-              disabled={uploading}
-              onClick={handleDemoPack}
-              className="inline-flex items-center gap-2 rounded-xl border border-[#E3ECE9] bg-white hover:bg-[#F0F8F5] px-4 py-2.5 text-sm font-medium text-[#192F36] min-h-[44px]"
-            >
-              <PackagePlus className="h-4 w-4 text-[#147D78]" />
-              <span>Use demo document pack</span>
-            </button>
-            <button
-              type="button"
-              disabled={uploading}
-              onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-2 rounded-xl bg-[#147D78] hover:bg-[#0F625F] px-4 py-2.5 text-sm font-medium text-white min-h-[44px]"
-            >
-              <UploadCloud className="h-4 w-4" />
-              <span>{uploading ? "Uploading..." : "Add documents"}</span>
-            </button>
-          </>
+          <button
+            type="button"
+            disabled={uploading}
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex items-center gap-2 rounded-xl bg-[#147D78] hover:bg-[#105F5B] px-4 py-2.5 text-sm font-medium text-white min-h-[44px]"
+          >
+            <UploadCloud className="h-4 w-4" />
+            <span>{uploading ? "Uploading..." : "Add documents"}</span>
+          </button>
         }
       />
 
-      {/* Dropzone */}
       <Card className="p-6 border-dashed border-2 border-[#147D78]/40 bg-[#F0F8F5]/40">
         <input
           ref={fileInputRef}
@@ -166,8 +144,8 @@ export default function CaseDocumentsPage() {
               <div className="text-sm font-semibold text-[#192F36]">
                 Drop PDF, JPG or PNG files here
               </div>
-              <div className="text-xs text-[#73858A]">
-                Maximum 10 MB per file. Stored privately with hash duplicate checks.
+              <div className="text-xs text-[#718389]">
+                Maximum 10 MB per file. Stored privately in Supabase Storage.
               </div>
             </div>
           </div>
@@ -175,32 +153,36 @@ export default function CaseDocumentsPage() {
             type="button"
             disabled={uploading}
             onClick={() => fileInputRef.current?.click()}
-            className="rounded-xl bg-[#147D78] hover:bg-[#0F625F] px-4 py-2.5 text-xs font-semibold text-white min-h-[40px]"
+            className="rounded-xl bg-[#147D78] hover:bg-[#105F5B] px-4 py-2.5 text-xs font-semibold text-white min-h-[40px]"
           >
             Choose files
           </button>
         </div>
       </Card>
 
-      {/* Document list */}
       {loading ? (
         <SkeletonBlock className="h-56" />
+      ) : docs.length === 0 ? (
+        <EmptyState
+          title="No documents uploaded yet"
+          description="Upload a PDF, JPG, or PNG document above to extract administrative metadata and link checklist evidence."
+        />
       ) : (
         <Card className="overflow-hidden">
           <div className="px-5 py-3.5 border-b border-[#E3ECE9] flex items-center justify-between">
-            <span className="text-xs font-semibold tracking-wider text-[#73858A] uppercase">
-              Case Document Pack ({docs.length})
+            <span className="text-xs font-semibold tracking-wider text-[#718389] uppercase">
+              Case Documents ({docs.length})
             </span>
             <Link
               href={`/app/cases/${caseId}/readiness`}
-              className="text-xs font-semibold text-[#147D78] hover:text-[#0F625F]"
+              className="text-xs font-semibold text-[#147D78] hover:text-[#105F5B]"
             >
               View readiness checklist →
             </Link>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
-              <thead className="bg-[#F4F7F6] border-b border-[#E3ECE9] text-[11px] font-semibold uppercase tracking-wider text-[#73858A]">
+              <thead className="bg-[#F4F7F6] border-b border-[#E3ECE9] text-[11px] font-semibold uppercase tracking-wider text-[#718389]">
                 <tr>
                   <th className="py-3 px-5">File</th>
                   <th className="py-3 px-4">Detected Type</th>
@@ -225,13 +207,13 @@ export default function CaseDocumentsPage() {
                         </div>
                       )}
                     </td>
-                    <td className="py-3.5 px-4 text-[#73858A]">
+                    <td className="py-3.5 px-4 text-[#718389]">
                       {d.detected_type ? d.detected_type.replace(/_/g, " ") : "Not extracted"}
                     </td>
-                    <td className="py-3.5 px-4 text-[#73858A]">
+                    <td className="py-3.5 px-4 text-[#718389]">
                       {(d.size_bytes / 1024).toFixed(1)} KB
                     </td>
-                    <td className="py-3.5 px-4 text-[#73858A]">{d.uploaded_by}</td>
+                    <td className="py-3.5 px-4 text-[#718389]">{d.uploaded_by}</td>
                     <td className="py-3.5 px-4">
                       <StatusChip status={d.processing_status} />
                     </td>
@@ -239,7 +221,7 @@ export default function CaseDocumentsPage() {
                       {d.extraction_id ? (
                         <Link
                           href={`/app/documents/${d.id}/review`}
-                          className="inline-flex items-center rounded-xl bg-[#E7F4F0] hover:bg-[#d5ece5] px-3 py-1.5 text-xs font-semibold text-[#0F625F]"
+                          className="inline-flex items-center rounded-xl bg-[#E7F4F0] hover:bg-[#d5ece5] px-3 py-1.5 text-xs font-semibold text-[#105F5B]"
                         >
                           Review fields
                         </Link>
@@ -248,10 +230,20 @@ export default function CaseDocumentsPage() {
                           type="button"
                           disabled={extractingId === d.id}
                           onClick={() => handleExtract(d.id)}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-[#147D78] hover:bg-[#0F625F] px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-[#147D78] hover:bg-[#105F5B] px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
                         >
                           <Sparkles className="h-3.5 w-3.5" />
                           <span>{extractingId === d.id ? "Extracting..." : "Run extraction"}</span>
+                        </button>
+                      )}
+                      {canDelete && (
+                        <button
+                          type="button"
+                          onClick={() => handleDelete(d.id, d.filename)}
+                          aria-label={`Delete ${d.filename}`}
+                          className="inline-flex items-center rounded-lg border border-[#E3ECE9] p-1.5 text-[#718389] hover:text-red-700 hover:bg-red-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
                         </button>
                       )}
                     </td>
@@ -262,12 +254,6 @@ export default function CaseDocumentsPage() {
           </div>
         </Card>
       )}
-
-      {/* Privacy note */}
-      <div className="rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs text-amber-900">
-        <strong>Privacy note:</strong> The demo uses synthetic files only. Uploaded documents are
-        stored privately and never shown in a public file listing.
-      </div>
     </div>
   );
 }

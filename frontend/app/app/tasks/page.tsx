@@ -7,12 +7,19 @@ import { useRole } from "@/components/providers/role-provider";
 import {
   Breadcrumbs,
   Card,
+  EmptyState,
   PageHeader,
   SkeletonBlock,
   StatusChip,
 } from "@/components/ui/primitives";
 import { apiFetch } from "@/lib/api/client";
-import type { DepartmentName, TaskItem, TaskPriority, TaskStatus } from "@/types/wardrelay";
+import type {
+  DepartmentName,
+  DischargeCase,
+  TaskItem,
+  TaskPriority,
+  TaskStatus,
+} from "@/types/wardrelay";
 
 const DEPT_FILTERS = [
   { label: "All tasks", value: "all" },
@@ -24,14 +31,15 @@ const DEPT_FILTERS = [
 ];
 
 export default function TasksPage() {
-  const { role, toast } = useRole();
+  const { toast } = useRole();
   const [filter, setFilter] = useState("all");
   const [viewMode, setViewMode] = useState<"board" | "table">("board");
   const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [cases, setCases] = useState<DischargeCase[]>([]);
   const [loading, setLoading] = useState(true);
   const [showCreate, setShowCreate] = useState(false);
 
-  const [newCaseId, setNewCaseId] = useState("WR-26018");
+  const [newCaseId, setNewCaseId] = useState("");
   const [newTitle, setNewTitle] = useState("");
   const [newDept, setNewDept] = useState<DepartmentName>("Nursing");
   const [newPriority, setNewPriority] = useState<TaskPriority>("high");
@@ -41,8 +49,15 @@ export default function TasksPage() {
     if (filter === "mine") params.set("assigned_to_me", "true");
     else if (filter !== "all") params.set("department", filter);
 
-    apiFetch<TaskItem[]>(`/api/v1/tasks?${params.toString()}`, {}, role)
-      .then((res) => setTasks(res))
+    Promise.all([
+      apiFetch<TaskItem[]>(`/api/v1/tasks?${params.toString()}`),
+      apiFetch<{ items: DischargeCase[] }>("/api/v1/cases?page_size=50"),
+    ])
+      .then(([t, c]) => {
+        setTasks(t);
+        setCases(c.items);
+        if (!newCaseId && c.items.length > 0) setNewCaseId(c.items[0].id);
+      })
       .catch(() => setTasks([]))
       .finally(() => setLoading(false));
   };
@@ -50,21 +65,17 @@ export default function TasksPage() {
   useEffect(() => {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filter, role]);
+  }, [filter]);
 
   const handleStatusChange = async (task: TaskItem, nextStatus: TaskStatus) => {
     try {
-      await apiFetch(
-        `/api/v1/tasks/${task.id}`,
-        {
-          method: "PATCH",
-          body: JSON.stringify({
-            status: nextStatus,
-            completion_note: nextStatus === "done" ? "Completed in WardRelay task board" : undefined,
-          }),
-        },
-        role
-      );
+      await apiFetch(`/api/v1/tasks/${task.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          status: nextStatus,
+          completion_note: nextStatus === "done" ? "Completed in WardRelay task board" : undefined,
+        }),
+      });
       toast(`Task '${task.title}' moved to ${nextStatus.replace("_", " ")}.`, "success");
       load();
     } catch (err) {
@@ -74,24 +85,20 @@ export default function TasksPage() {
 
   const handleCreateTask = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newTitle.trim()) {
-      toast("Task title is required.", "error");
+    if (!newCaseId || !newTitle.trim()) {
+      toast("Select a case and enter a task title.", "error");
       return;
     }
     try {
-      await apiFetch(
-        "/api/v1/tasks",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            case_id: newCaseId,
-            title: newTitle.trim(),
-            department: newDept,
-            priority: newPriority,
-          }),
-        },
-        role
-      );
+      await apiFetch("/api/v1/tasks", {
+        method: "POST",
+        body: JSON.stringify({
+          case_id: newCaseId,
+          title: newTitle.trim(),
+          department: newDept,
+          priority: newPriority,
+        }),
+      });
       toast("Task created and audited.", "success");
       setNewTitle("");
       setShowCreate(false);
@@ -116,8 +123,9 @@ export default function TasksPage() {
         actions={
           <button
             type="button"
+            disabled={cases.length === 0}
             onClick={() => setShowCreate((v) => !v)}
-            className="inline-flex items-center gap-2 rounded-xl bg-[#147D78] hover:bg-[#0F625F] px-4 py-2.5 text-sm font-medium text-white min-h-[44px]"
+            className="inline-flex items-center gap-2 rounded-xl bg-[#147D78] hover:bg-[#105F5B] px-4 py-2.5 text-sm font-medium text-white min-h-[44px] disabled:opacity-50"
           >
             <Plus className="h-4 w-4" />
             <span>Create task</span>
@@ -135,10 +143,11 @@ export default function TasksPage() {
                 onChange={(e) => setNewCaseId(e.target.value)}
                 className="w-full rounded-xl border border-[#E3ECE9] px-3 py-2 text-sm bg-white"
               >
-                <option value="WR-26018">WR-26018</option>
-                <option value="WR-26017">WR-26017</option>
-                <option value="WR-26015">WR-26015</option>
-                <option value="WR-26014">WR-26014</option>
+                {cases.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.case_code} — {c.patient_display_name}
+                  </option>
+                ))}
               </select>
             </div>
             <div>
@@ -176,7 +185,7 @@ export default function TasksPage() {
               </select>
               <button
                 type="submit"
-                className="flex-1 rounded-xl bg-[#147D78] hover:bg-[#0F625F] px-4 py-2 text-sm font-semibold text-white"
+                className="flex-1 rounded-xl bg-[#147D78] hover:bg-[#105F5B] px-4 py-2 text-sm font-semibold text-white"
               >
                 Save
               </button>
@@ -185,7 +194,6 @@ export default function TasksPage() {
         </Card>
       )}
 
-      {/* Department filters + View toggle */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap gap-1.5">
           {DEPT_FILTERS.map((f) => (
@@ -196,7 +204,7 @@ export default function TasksPage() {
               className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors min-h-[36px] ${
                 filter === f.value
                   ? "bg-[#192F36] text-white"
-                  : "bg-white border border-[#E3ECE9] text-[#73858A] hover:text-[#192F36]"
+                  : "bg-white border border-[#E3ECE9] text-[#718389] hover:text-[#192F36]"
               }`}
             >
               {f.label}
@@ -209,7 +217,7 @@ export default function TasksPage() {
             type="button"
             onClick={() => setViewMode("board")}
             className={`rounded-lg px-3 py-1.5 font-medium ${
-              viewMode === "board" ? "bg-[#192F36] text-white" : "text-[#73858A]"
+              viewMode === "board" ? "bg-[#192F36] text-white" : "text-[#718389]"
             }`}
           >
             Board
@@ -218,7 +226,7 @@ export default function TasksPage() {
             type="button"
             onClick={() => setViewMode("table")}
             className={`rounded-lg px-3 py-1.5 font-medium ${
-              viewMode === "table" ? "bg-[#192F36] text-white" : "text-[#73858A]"
+              viewMode === "table" ? "bg-[#192F36] text-white" : "text-[#718389]"
             }`}
           >
             Table
@@ -228,11 +236,16 @@ export default function TasksPage() {
 
       {loading ? (
         <SkeletonBlock className="h-80" />
+      ) : tasks.length === 0 ? (
+        <EmptyState
+          title="No pending tasks"
+          description="Tasks assigned to your department will appear here once cases are created."
+        />
       ) : viewMode === "table" ? (
         <Card className="overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
-              <thead className="bg-[#F4F7F6] border-b border-[#E3ECE9] text-[11px] font-semibold uppercase tracking-wider text-[#73858A]">
+              <thead className="bg-[#F4F7F6] border-b border-[#E3ECE9] text-[11px] font-semibold uppercase tracking-wider text-[#718389]">
                 <tr>
                   <th className="py-3 px-5">Task</th>
                   <th className="py-3 px-4">Case</th>
@@ -252,8 +265,8 @@ export default function TasksPage() {
                         {t.case_code}
                       </Link>
                     </td>
-                    <td className="py-3 px-4 text-[#73858A]">{t.department}</td>
-                    <td className="py-3 px-4 text-[#73858A]">{t.assigned_to_name || "Unassigned"}</td>
+                    <td className="py-3 px-4 text-[#718389]">{t.department}</td>
+                    <td className="py-3 px-4 text-[#718389]">{t.assigned_to_name || "Unassigned"}</td>
                     <td className="py-3 px-4">
                       <StatusChip status={t.overdue && t.status !== "done" ? "overdue" : t.priority} />
                     </td>
@@ -274,7 +287,7 @@ export default function TasksPage() {
                         <button
                           type="button"
                           onClick={() => handleStatusChange(t, "done")}
-                          className="rounded-lg bg-[#147D78] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#0F625F]"
+                          className="rounded-lg bg-[#147D78] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#105F5B]"
                         >
                           Done
                         </button>
@@ -300,11 +313,11 @@ export default function TasksPage() {
                     <span className={`h-2 w-2 rounded-full ${col.dot}`} />
                     <span>{col.title}</span>
                   </div>
-                  <span className="text-xs font-medium text-[#73858A]">{colTasks.length}</span>
+                  <span className="text-xs font-medium text-[#718389]">{colTasks.length}</span>
                 </div>
 
                 {colTasks.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-[#E3ECE9] p-6 text-center text-xs text-[#73858A]">
+                  <div className="rounded-xl border border-dashed border-[#E3ECE9] p-6 text-center text-xs text-[#718389]">
                     No tasks in {col.title.toLowerCase()}
                   </div>
                 ) : (
@@ -317,7 +330,7 @@ export default function TasksPage() {
                         {t.overdue && t.status !== "done" && <StatusChip status="overdue" />}
                       </div>
 
-                      <div className="text-xs text-[#73858A] flex items-center gap-1.5">
+                      <div className="text-xs text-[#718389] flex items-center gap-1.5">
                         <Link
                           href={`/app/cases/${t.case_code}`}
                           className="font-semibold text-[#147D78] hover:underline"
@@ -351,7 +364,7 @@ export default function TasksPage() {
                             <button
                               type="button"
                               onClick={() => handleStatusChange(t, "done")}
-                              className="inline-flex items-center gap-1 rounded-lg bg-[#147D78] hover:bg-[#0F625F] px-2.5 py-1 text-xs font-medium text-white"
+                              className="inline-flex items-center gap-1 rounded-lg bg-[#147D78] hover:bg-[#105F5B] px-2.5 py-1 text-xs font-medium text-white"
                             >
                               <CheckCircle2 className="h-3 w-3" />
                               <span>Done</span>
@@ -361,7 +374,7 @@ export default function TasksPage() {
                       </div>
 
                       {t.completed_by && (
-                        <div className="text-[11px] text-[#73858A] flex items-center gap-1 pt-1 border-t border-[#E3ECE9]">
+                        <div className="text-[11px] text-[#718389] flex items-center gap-1 pt-1 border-t border-[#E3ECE9]">
                           <Clock className="h-3 w-3" />
                           <span>Completed by {t.completed_by}</span>
                         </div>

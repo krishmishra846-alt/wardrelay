@@ -1,0 +1,725 @@
+import re
+import uuid
+from datetime import datetime, timezone
+from typing import List, Optional
+from supabase import Client
+from app.core.auth import get_supabase_admin
+from app.models.schemas import (
+    AuditEvent,
+    AuthIdentity,
+    CaseChecklistItem,
+    CaseDocument,
+    CaseStatus,
+    ChecklistItemStatus,
+    ChecklistRule,
+    DepartmentName,
+    DischargeCase,
+    DocumentExtraction,
+    DocumentProcessingStatus,
+    DocumentType,
+    ExtractedField,
+    HospitalProfile,
+    InvitationItem,
+    OnboardingRequest,
+    ReviewEvent,
+    Role,
+    SignatureMarker,
+    TaskItem,
+    TaskPriority,
+    TaskStatus,
+    TeamMember,
+)
+
+BUCKET_NAME = "case-documents"
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _slugify(name: str) -> str:
+    base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "hospital"
+    return f"{base}-{uuid.uuid4().hex[:6]}"
+
+
+def _to_case(row: dict) -> DischargeCase:
+    return DischargeCase(
+        id=row["id"],
+        hospital_id=row["hospital_id"],
+        case_code=row["case_code"],
+        patient_display_name=row["patient_display_name"],
+        patient_code=row["patient_code"],
+        ward=row["ward"],
+        bed=row["bed"],
+        admission_reference=row["admission_reference"],
+        assigned_coordinator=row["assigned_coordinator"],
+        status=CaseStatus(row["status"]),
+        owner_department=DepartmentName(row.get("owner_department") or "Coordination"),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _to_doc(row: dict) -> CaseDocument:
+    return CaseDocument(
+        id=row["id"],
+        hospital_id=row["hospital_id"],
+        case_id=row["case_id"],
+        filename=row["filename"],
+        content_type=row["content_type"],
+        size_bytes=row["size_bytes"],
+        file_hash=row["file_hash"],
+        storage_key=row["storage_key"],
+        uploaded_by=row["uploaded_by"],
+        uploaded_by_role=Role(row["uploaded_by_role"]),
+        processing_status=DocumentProcessingStatus(row["processing_status"]),
+        detected_type=DocumentType(row["detected_type"]) if row.get("detected_type") else None,
+        is_duplicate=bool(row.get("is_duplicate", False)),
+        duplicate_of_filename=row.get("duplicate_of_filename"),
+        page_count=row.get("page_count") or 1,
+        extracted_pages=row.get("extracted_pages") or [],
+        extraction_id=row.get("extraction_id"),
+        extraction_error=row.get("extraction_error"),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _to_extraction(row: dict) -> DocumentExtraction:
+    return DocumentExtraction(
+        id=row["id"],
+        document_id=row["document_id"],
+        case_id=row["case_id"],
+        hospital_id=row["hospital_id"],
+        document_type=DocumentType(row["document_type"]),
+        case_reference=row.get("case_reference"),
+        document_date=row.get("document_date"),
+        facility_name=row.get("facility_name"),
+        signature_marker=SignatureMarker(row.get("signature_marker") or "unclear"),
+        fields=[ExtractedField(**f) for f in (row.get("fields_json") or [])],
+        is_mock=bool(row.get("is_mock", False)),
+        model_used=row.get("model_used") or "gemini",
+        human_reviewed=bool(row.get("human_reviewed", False)),
+        reviewed_by=row.get("reviewed_by"),
+        reviewed_at=row.get("reviewed_at"),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _to_rule(row: dict) -> ChecklistRule:
+    return ChecklistRule(
+        id=row["id"],
+        hospital_id=row["hospital_id"],
+        title=row["title"],
+        description=row["description"],
+        requirement_type=row["requirement_type"],
+        document_type=DocumentType(row["document_type"]) if row.get("document_type") else None,
+        owner_department=DepartmentName(row["owner_department"]),
+        required=bool(row.get("required", True)),
+        human_confirmation_required=bool(row.get("human_confirmation_required", True)),
+        active=bool(row.get("active", True)),
+        sort_order=row.get("sort_order", 1),
+    )
+
+
+def _to_checklist_item(row: dict) -> CaseChecklistItem:
+    return CaseChecklistItem(
+        id=row["id"],
+        hospital_id=row["hospital_id"],
+        case_id=row["case_id"],
+        rule_id=row["rule_id"],
+        title=row["title"],
+        description=row.get("description") or "",
+        requirement_type=row.get("requirement_type") or "document_present",
+        document_type=DocumentType(row["document_type"]) if row.get("document_type") else None,
+        owner_department=DepartmentName(row["owner_department"]),
+        required=bool(row.get("required", True)),
+        status=ChecklistItemStatus(row["status"]),
+        evidence_document_id=row.get("evidence_document_id"),
+        evidence_label=row.get("evidence_label"),
+        evidence_page=row.get("evidence_page"),
+        evidence_snippet=row.get("evidence_snippet"),
+        confirmed_by=row.get("confirmed_by"),
+        confirmed_at=row.get("confirmed_at"),
+        blocker_reason=row.get("blocker_reason"),
+    )
+
+
+def _to_task(row: dict) -> TaskItem:
+    return TaskItem(
+        id=row["id"],
+        hospital_id=row["hospital_id"],
+        case_id=row["case_id"],
+        case_code=row.get("case_code") or "",
+        title=row["title"],
+        description=row.get("description"),
+        department=DepartmentName(row["department"]),
+        assigned_to=row.get("assigned_to"),
+        assigned_to_name=row.get("assigned_to_name"),
+        priority=TaskPriority(row.get("priority") or "normal"),
+        status=TaskStatus(row["status"]),
+        due_at=row.get("due_at"),
+        overdue=bool(row.get("overdue", False)),
+        checklist_item_id=row.get("checklist_item_id"),
+        completion_note=row.get("completion_note"),
+        completed_by=row.get("completed_by"),
+        completed_at=row.get("completed_at"),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _to_review(row: dict) -> ReviewEvent:
+    return ReviewEvent(
+        id=row["id"],
+        hospital_id=row["hospital_id"],
+        case_id=row["case_id"],
+        action=row["action"],
+        reason=row.get("reason"),
+        actor_id=row["actor_id"],
+        actor_name=row.get("actor_name") or "",
+        actor_role=Role(row["actor_role"]),
+        created_at=row["created_at"],
+    )
+
+
+def _to_audit(row: dict) -> AuditEvent:
+    return AuditEvent(
+        id=row["id"],
+        hospital_id=row["hospital_id"],
+        case_id=row.get("case_id"),
+        case_code=row.get("case_code"),
+        actor_id=row["actor_id"],
+        actor_name=row["actor_name"],
+        actor_role=row["actor_role"],
+        event_type=row["event_type"],
+        summary=row["summary"],
+        is_mock=bool(row.get("is_mock", False)),
+        created_at=row["created_at"],
+    )
+
+
+class SupabaseStore:
+    def __init__(self, client: Optional[Client] = None) -> None:
+        self.sb = client or get_supabase_admin()
+
+    # ---------- Onboarding & Invitations ----------
+    def onboard_hospital(self, identity: AuthIdentity, payload: OnboardingRequest) -> dict:
+        existing = (
+            self.sb.table("memberships")
+            .select("id")
+            .eq("user_id", identity.user_id)
+            .eq("status", "active")
+            .limit(1)
+            .execute()
+        )
+        if existing.data:
+            raise ValueError("User already belongs to an active hospital workspace.")
+
+        hosp_id = str(uuid.uuid4())
+        self.sb.table("hospitals").insert(
+            {
+                "id": hosp_id,
+                "name": payload.hospital_name.strip(),
+                "slug": _slugify(payload.hospital_name),
+                "organization_type": payload.organization_type,
+                "location": payload.location.strip(),
+                "contact_email": payload.contact_email.strip(),
+                "timezone": payload.timezone,
+            }
+        ).execute()
+
+        for dept in ("Documents", "Nursing", "Pharmacy", "Billing", "Coordination", "Clinician"):
+            self.sb.table("departments").insert({"hospital_id": hosp_id, "name": dept}).execute()
+
+        self.sb.table("memberships").insert(
+            {
+                "hospital_id": hosp_id,
+                "user_id": identity.user_id,
+                "display_name": payload.admin_full_name.strip(),
+                "email": identity.email,
+                "role": Role.administrator.value,
+                "department": DepartmentName.coordination.value,
+                "designation": payload.designation.strip(),
+                "contact_phone": payload.contact_phone.strip(),
+                "status": "active",
+            }
+        ).execute()
+
+        if payload.use_default_checklist:
+            default_rules = [
+                ("Admission record present", "Verified admission record attached.", "document_present", "admission_record", "Documents", 1),
+                ("Discharge summary present", "Administrative discharge summary packet attached.", "document_present", "discharge_summary", "Documents", 2),
+                ("Nursing clearance attested", "Ward nursing staff confirms handoff checklist.", "attestation", "nursing_clearance", "Nursing", 3),
+                ("Pharmacy clearance attested", "Pharmacy confirms medication reconciliation.", "attestation", "pharmacy_clearance", "Pharmacy", 4),
+                ("Billing settlement marked", "Billing department confirms administrative settlement.", "billing_settlement", "billing_clearance", "Billing", 5),
+                ("Coordinator packet check", "Ward coordinator confirms packet completeness.", "packet_check", None, "Coordination", 6),
+            ]
+            for title, desc, req_type, doc_type, dept, order in default_rules:
+                self.sb.table("checklist_rules").insert(
+                    {
+                        "hospital_id": hosp_id,
+                        "title": title,
+                        "description": desc,
+                        "requirement_type": req_type,
+                        "document_type": doc_type,
+                        "owner_department": dept,
+                        "required": True,
+                        "human_confirmation_required": True,
+                        "active": True,
+                        "sort_order": order,
+                    }
+                ).execute()
+
+        self.add_audit(
+            hospital_id=hosp_id,
+            actor_id=identity.user_id,
+            actor_name=payload.admin_full_name.strip(),
+            actor_role=Role.administrator.value,
+            event_type="workspace_created",
+            summary=f"Created hospital workspace '{payload.hospital_name.strip()}'",
+        )
+        return {"hospital_id": hosp_id, "hospital_name": payload.hospital_name.strip()}
+
+    def get_pending_invitations_for_email(self, email: str) -> List[InvitationItem]:
+        res = (
+            self.sb.table("invitations")
+            .select("*")
+            .ilike("email", email.strip())
+            .eq("status", "pending")
+            .execute()
+        )
+        return [
+            InvitationItem(
+                id=r["id"],
+                hospital_id=r["hospital_id"],
+                email=r["email"],
+                role=Role(r["role"]),
+                department=DepartmentName(r["department"]),
+                invited_by_name=r["invited_by_name"],
+                token=r["token"],
+                status=r["status"],
+                created_at=r["created_at"],
+            )
+            for r in (res.data or [])
+        ]
+
+    def list_hospital_invitations(self, hospital_id: str) -> List[InvitationItem]:
+        res = (
+            self.sb.table("invitations")
+            .select("*")
+            .eq("hospital_id", hospital_id)
+            .order("created_at", desc=True)
+            .execute()
+        )
+        return [
+            InvitationItem(
+                id=r["id"],
+                hospital_id=r["hospital_id"],
+                email=r["email"],
+                role=Role(r["role"]),
+                department=DepartmentName(r["department"]),
+                invited_by_name=r["invited_by_name"],
+                token=r["token"],
+                status=r["status"],
+                created_at=r["created_at"],
+            )
+            for r in (res.data or [])
+        ]
+
+    def create_invitation(
+        self,
+        hospital_id: str,
+        invited_by: str,
+        invited_by_name: str,
+        email: str,
+        role: Role,
+        department: DepartmentName,
+    ) -> InvitationItem:
+        token = uuid.uuid4().hex
+        res = (
+            self.sb.table("invitations")
+            .insert(
+                {
+                    "hospital_id": hospital_id,
+                    "email": email.strip().lower(),
+                    "role": role.value,
+                    "department": department.value,
+                    "invited_by": invited_by,
+                    "invited_by_name": invited_by_name,
+                    "token": token,
+                    "status": "pending",
+                }
+            )
+            .execute()
+        )
+        r = res.data[0]
+        return InvitationItem(
+            id=r["id"],
+            hospital_id=r["hospital_id"],
+            email=r["email"],
+            role=Role(r["role"]),
+            department=DepartmentName(r["department"]),
+            invited_by_name=r["invited_by_name"],
+            token=r["token"],
+            status=r["status"],
+            created_at=r["created_at"],
+        )
+
+    def accept_invitation(self, token: str, identity: AuthIdentity) -> dict:
+        res = (
+            self.sb.table("invitations")
+            .select("*")
+            .eq("token", token)
+            .eq("status", "pending")
+            .limit(1)
+            .execute()
+        )
+        if not res.data:
+            raise ValueError("Invitation not found or already used.")
+        inv = res.data[0]
+        if inv["email"].lower() != identity.email.lower():
+            raise PermissionError("This invitation was issued to a different email address.")
+
+        self.sb.table("memberships").insert(
+            {
+                "hospital_id": inv["hospital_id"],
+                "user_id": identity.user_id,
+                "display_name": identity.name,
+                "email": identity.email,
+                "role": inv["role"],
+                "department": inv["department"],
+                "status": "active",
+            }
+        ).execute()
+        self.sb.table("invitations").update({"status": "accepted"}).eq("id", inv["id"]).execute()
+        self.add_audit(
+            hospital_id=inv["hospital_id"],
+            actor_id=identity.user_id,
+            actor_name=identity.name,
+            actor_role=inv["role"],
+            event_type="invitation_accepted",
+            summary=f"{identity.name} joined workspace as {inv['role']}",
+        )
+        return {"hospital_id": inv["hospital_id"], "role": inv["role"]}
+
+    def revoke_invitation(self, hospital_id: str, invitation_id: str) -> None:
+        self.sb.table("invitations").update({"status": "revoked"}).eq("id", invitation_id).eq(
+            "hospital_id", hospital_id
+        ).execute()
+
+    # ---------- Hospital & Team ----------
+    def get_hospital(self, hospital_id: str) -> HospitalProfile:
+        res = self.sb.table("hospitals").select("*").eq("id", hospital_id).limit(1).execute()
+        r = res.data[0]
+        return HospitalProfile(
+            id=r["id"],
+            name=r["name"],
+            slug=r["slug"],
+            organization_type=r.get("organization_type") or "General Hospital",
+            location=r.get("location") or "",
+            contact_email=r.get("contact_email") or "",
+            timezone=r.get("timezone") or "Asia/Kolkata",
+        )
+
+    def update_hospital(self, hospital_id: str, updates: dict) -> HospitalProfile:
+        clean = {k: v for k, v in updates.items() if v is not None}
+        if clean:
+            self.sb.table("hospitals").update(clean).eq("id", hospital_id).execute()
+        return self.get_hospital(hospital_id)
+
+    def list_members(self, hospital_id: str) -> List[TeamMember]:
+        res = (
+            self.sb.table("memberships")
+            .select("*")
+            .eq("hospital_id", hospital_id)
+            .order("created_at")
+            .execute()
+        )
+        return [
+            TeamMember(
+                id=r["id"],
+                hospital_id=r["hospital_id"],
+                user_id=r["user_id"],
+                name=r["display_name"],
+                email=r["email"],
+                role=Role(r["role"]),
+                department=DepartmentName(r["department"]),
+                designation=r.get("designation") or "",
+                status=r.get("status") or "active",
+            )
+            for r in (res.data or [])
+        ]
+
+    def update_member(self, hospital_id: str, member_id: str, updates: dict) -> TeamMember:
+        self.sb.table("memberships").update(updates).eq("id", member_id).eq(
+            "hospital_id", hospital_id
+        ).execute()
+        res = (
+            self.sb.table("memberships")
+            .select("*")
+            .eq("id", member_id)
+            .eq("hospital_id", hospital_id)
+            .limit(1)
+            .execute()
+        )
+        r = res.data[0]
+        return TeamMember(
+            id=r["id"],
+            hospital_id=r["hospital_id"],
+            user_id=r["user_id"],
+            name=r["display_name"],
+            email=r["email"],
+            role=Role(r["role"]),
+            department=DepartmentName(r["department"]),
+            designation=r.get("designation") or "",
+            status=r.get("status") or "active",
+        )
+
+    # ---------- Cases, Rules & Checklist ----------
+    def list_cases(self, hospital_id: str) -> List[DischargeCase]:
+        res = (
+            self.sb.table("discharge_cases")
+            .select("*")
+            .eq("hospital_id", hospital_id)
+            .order("updated_at", desc=True)
+            .execute()
+        )
+        return [_to_case(r) for r in (res.data or [])]
+
+    def get_case(self, hospital_id: str, case_id_or_code: str) -> Optional[DischargeCase]:
+        res = (
+            self.sb.table("discharge_cases")
+            .select("*")
+            .eq("hospital_id", hospital_id)
+            .or_(f"id.eq.{case_id_or_code},case_code.eq.{case_id_or_code}")
+            .limit(1)
+            .execute()
+        )
+        if not res.data:
+            return None
+        return _to_case(res.data[0])
+
+    def create_case(self, hospital_id: str, payload: dict) -> DischargeCase:
+        res = self.sb.table("discharge_cases").insert(payload).execute()
+        return _to_case(res.data[0])
+
+    def update_case_status(self, hospital_id: str, case_id: str, status: CaseStatus) -> None:
+        self.sb.table("discharge_cases").update(
+            {"status": status.value, "updated_at": utc_now_iso()}
+        ).eq("id", case_id).eq("hospital_id", hospital_id).execute()
+
+    def list_rules(self, hospital_id: str) -> List[ChecklistRule]:
+        res = (
+            self.sb.table("checklist_rules")
+            .select("*")
+            .eq("hospital_id", hospital_id)
+            .order("sort_order")
+            .execute()
+        )
+        return [_to_rule(r) for r in (res.data or [])]
+
+    def upsert_rule(self, hospital_id: str, rule_id: Optional[str], data: dict) -> ChecklistRule:
+        if rule_id:
+            self.sb.table("checklist_rules").update(data).eq("id", rule_id).eq(
+                "hospital_id", hospital_id
+            ).execute()
+            res = (
+                self.sb.table("checklist_rules")
+                .select("*")
+                .eq("id", rule_id)
+                .eq("hospital_id", hospital_id)
+                .limit(1)
+                .execute()
+            )
+            return _to_rule(res.data[0])
+        data["hospital_id"] = hospital_id
+        res = self.sb.table("checklist_rules").insert(data).execute()
+        return _to_rule(res.data[0])
+
+    def list_checklist_items(self, hospital_id: str, case_id: Optional[str] = None) -> List[CaseChecklistItem]:
+        q = self.sb.table("case_checklist_items").select("*").eq("hospital_id", hospital_id)
+        if case_id:
+            q = q.eq("case_id", case_id)
+        res = q.execute()
+        return [_to_checklist_item(r) for r in (res.data or [])]
+
+    def insert_checklist_item(self, payload: dict) -> None:
+        self.sb.table("case_checklist_items").insert(payload).execute()
+
+    def update_checklist_item(self, hospital_id: str, item_id: str, updates: dict) -> CaseChecklistItem:
+        self.sb.table("case_checklist_items").update(updates).eq("id", item_id).eq(
+            "hospital_id", hospital_id
+        ).execute()
+        res = (
+            self.sb.table("case_checklist_items")
+            .select("*")
+            .eq("id", item_id)
+            .eq("hospital_id", hospital_id)
+            .limit(1)
+            .execute()
+        )
+        return _to_checklist_item(res.data[0])
+
+    # ---------- Documents & Storage ----------
+    def list_documents(self, hospital_id: str, case_id: Optional[str] = None) -> List[CaseDocument]:
+        q = self.sb.table("documents").select("*").eq("hospital_id", hospital_id)
+        if case_id:
+            q = q.eq("case_id", case_id)
+        res = q.order("created_at", desc=True).execute()
+        return [_to_doc(r) for r in (res.data or [])]
+
+    def get_document(self, hospital_id: str, document_id: str) -> Optional[CaseDocument]:
+        res = (
+            self.sb.table("documents")
+            .select("*")
+            .eq("id", document_id)
+            .eq("hospital_id", hospital_id)
+            .limit(1)
+            .execute()
+        )
+        return _to_doc(res.data[0]) if res.data else None
+
+    def upload_document_bytes(self, storage_key: str, raw: bytes, content_type: str) -> None:
+        self.sb.storage.from_(BUCKET_NAME).upload(
+            path=storage_key,
+            file=raw,
+            file_options={"content-type": content_type},
+        )
+
+    def download_document_bytes(self, storage_key: str) -> bytes:
+        return self.sb.storage.from_(BUCKET_NAME).download(storage_key)
+
+    def delete_document(self, hospital_id: str, doc: CaseDocument) -> None:
+        try:
+            self.sb.storage.from_(BUCKET_NAME).remove([doc.storage_key])
+        except Exception:
+            pass
+        self.sb.table("documents").delete().eq("id", doc.id).eq("hospital_id", hospital_id).execute()
+
+    def insert_document(self, payload: dict) -> CaseDocument:
+        res = self.sb.table("documents").insert(payload).execute()
+        return _to_doc(res.data[0])
+
+    def update_document(self, hospital_id: str, doc_id: str, updates: dict) -> None:
+        self.sb.table("documents").update(updates).eq("id", doc_id).eq("hospital_id", hospital_id).execute()
+
+    # ---------- Extractions ----------
+    def list_extractions(self, hospital_id: str, case_id: Optional[str] = None) -> List[DocumentExtraction]:
+        q = self.sb.table("document_extractions").select("*").eq("hospital_id", hospital_id)
+        if case_id:
+            q = q.eq("case_id", case_id)
+        res = q.order("created_at", desc=True).execute()
+        return [_to_extraction(r) for r in (res.data or [])]
+
+    def get_extraction(self, hospital_id: str, extraction_id: str) -> Optional[DocumentExtraction]:
+        res = (
+            self.sb.table("document_extractions")
+            .select("*")
+            .eq("id", extraction_id)
+            .eq("hospital_id", hospital_id)
+            .limit(1)
+            .execute()
+        )
+        return _to_extraction(res.data[0]) if res.data else None
+
+    def get_extraction_by_doc(self, hospital_id: str, document_id: str) -> Optional[DocumentExtraction]:
+        res = (
+            self.sb.table("document_extractions")
+            .select("*")
+            .eq("document_id", document_id)
+            .eq("hospital_id", hospital_id)
+            .limit(1)
+            .execute()
+        )
+        return _to_extraction(res.data[0]) if res.data else None
+
+    def upsert_extraction(self, payload: dict) -> DocumentExtraction:
+        existing = self.get_extraction_by_doc(payload["hospital_id"], payload["document_id"])
+        if existing:
+            self.sb.table("document_extractions").update(payload).eq("id", existing.id).execute()
+            return self.get_extraction(payload["hospital_id"], existing.id)  # type: ignore
+        res = self.sb.table("document_extractions").insert(payload).execute()
+        return _to_extraction(res.data[0])
+
+    # ---------- Tasks ----------
+    def list_tasks(self, hospital_id: str, case_id: Optional[str] = None) -> List[TaskItem]:
+        q = self.sb.table("tasks").select("*").eq("hospital_id", hospital_id)
+        if case_id:
+            q = q.eq("case_id", case_id)
+        res = q.order("created_at", desc=True).execute()
+        return [_to_task(r) for r in (res.data or [])]
+
+    def get_task(self, hospital_id: str, task_id: str) -> Optional[TaskItem]:
+        res = (
+            self.sb.table("tasks")
+            .select("*")
+            .eq("id", task_id)
+            .eq("hospital_id", hospital_id)
+            .limit(1)
+            .execute()
+        )
+        return _to_task(res.data[0]) if res.data else None
+
+    def insert_task(self, payload: dict) -> TaskItem:
+        res = self.sb.table("tasks").insert(payload).execute()
+        return _to_task(res.data[0])
+
+    def update_task(self, hospital_id: str, task_id: str, updates: dict) -> TaskItem:
+        self.sb.table("tasks").update(updates).eq("id", task_id).eq("hospital_id", hospital_id).execute()
+        return self.get_task(hospital_id, task_id)  # type: ignore
+
+    # ---------- Review & Audit Events ----------
+    def list_review_events(self, hospital_id: str, case_id: Optional[str] = None) -> List[ReviewEvent]:
+        q = self.sb.table("review_events").select("*").eq("hospital_id", hospital_id)
+        if case_id:
+            q = q.eq("case_id", case_id)
+        res = q.order("created_at", desc=True).execute()
+        return [_to_review(r) for r in (res.data or [])]
+
+    def insert_review_event(self, payload: dict) -> ReviewEvent:
+        res = self.sb.table("review_events").insert(payload).execute()
+        return _to_review(res.data[0])
+
+    def list_audit_events(self, hospital_id: str, case_id: Optional[str] = None) -> List[AuditEvent]:
+        q = self.sb.table("audit_events").select("*").eq("hospital_id", hospital_id)
+        if case_id:
+            q = q.eq("case_id", case_id)
+        res = q.order("created_at", desc=True).execute()
+        return [_to_audit(r) for r in (res.data or [])]
+
+    def add_audit(
+        self,
+        hospital_id: str,
+        actor_id: str,
+        actor_name: str,
+        actor_role: str,
+        event_type: str,
+        summary: str,
+        case_id: Optional[str] = None,
+        case_code: Optional[str] = None,
+        is_mock: bool = False,
+    ) -> AuditEvent:
+        res = (
+            self.sb.table("audit_events")
+            .insert(
+                {
+                    "hospital_id": hospital_id,
+                    "case_id": case_id,
+                    "case_code": case_code,
+                    "actor_id": actor_id,
+                    "actor_name": actor_name,
+                    "actor_role": actor_role,
+                    "event_type": event_type,
+                    "summary": summary,
+                    "is_mock": is_mock,
+                }
+            )
+            .execute()
+        )
+        return _to_audit(res.data[0])
+
+
+def get_supabase_store() -> SupabaseStore:
+    return SupabaseStore()

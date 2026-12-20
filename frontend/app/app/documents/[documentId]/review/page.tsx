@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { AlertTriangle, CheckCircle2, Flag, RefreshCw, ZoomIn, ZoomOut } from "lucide-react";
+import { CheckCircle2, Flag, RefreshCw, ZoomIn, ZoomOut } from "lucide-react";
 import { useRole } from "@/components/providers/role-provider";
 import {
   Breadcrumbs,
@@ -13,6 +13,7 @@ import {
   StatusChip,
 } from "@/components/ui/primitives";
 import { apiFetch, getDocumentContentUrl } from "@/lib/api/client";
+import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 import type {
   CaseDocument,
   DischargeCase,
@@ -30,17 +31,18 @@ export default function DocumentReviewPage() {
   const params = useParams<{ documentId: string }>();
   const documentId = params.documentId;
   const router = useRouter();
-  const { role, toast } = useRole();
+  const { toast } = useRole();
 
   const [data, setData] = useState<DocumentDetailPayload | null>(null);
   const [fields, setFields] = useState<ExtractedField[]>([]);
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [previewMode, setPreviewMode] = useState<"file" | "text">("file");
   const [zoom, setZoom] = useState(100);
 
   const load = () => {
-    apiFetch<DocumentDetailPayload>(`/api/v1/documents/${documentId}`, {}, role)
+    apiFetch<DocumentDetailPayload>(`/api/v1/documents/${documentId}`)
       .then((res) => {
         setData(res);
         setFields(res.extraction?.fields || []);
@@ -52,12 +54,33 @@ export default function DocumentReviewPage() {
   useEffect(() => {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [documentId, role]);
+  }, [documentId]);
+
+  useEffect(() => {
+    let objectUrl: string | null = null;
+    const fetchProtectedBlob = async () => {
+      const supabase = getSupabaseBrowserClient();
+      const token = supabase ? (await supabase.auth.getSession()).data.session?.access_token : null;
+      if (!token) return;
+      const res = await fetch(getDocumentContentUrl(documentId), {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const blob = await res.blob();
+        objectUrl = URL.createObjectURL(blob);
+        setBlobUrl(objectUrl);
+      }
+    };
+    fetchProtectedBlob();
+    return () => {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [documentId]);
 
   const handleReExtract = async () => {
     setSaving(true);
     try {
-      await apiFetch(`/api/v1/documents/${documentId}/extract`, { method: "POST" }, role);
+      await apiFetch(`/api/v1/documents/${documentId}/extract`, { method: "POST" });
       toast("Extraction refreshed. Confirm every field before readiness updates.", "success");
       load();
     } catch (err) {
@@ -76,17 +99,13 @@ export default function DocumentReviewPage() {
         confirmed: action === "confirm",
         flagged: action === "flag",
       }));
-      await apiFetch(
-        `/api/v1/extractions/${data.extraction.id}/review`,
-        {
-          method: "PATCH",
-          body: JSON.stringify({
-            fields: updatedFields,
-            action,
-          }),
-        },
-        role
-      );
+      await apiFetch(`/api/v1/extractions/${data.extraction.id}/review`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          fields: updatedFields,
+          action,
+        }),
+      });
       toast(
         action === "confirm"
           ? "Extracted fields confirmed. Checklist readiness updated."
@@ -140,7 +159,7 @@ export default function DocumentReviewPage() {
               type="button"
               disabled={saving}
               onClick={handleReExtract}
-              className="inline-flex items-center gap-2 rounded-xl bg-[#147D78] hover:bg-[#0F625F] px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50"
+              className="inline-flex items-center gap-2 rounded-xl bg-[#147D78] hover:bg-[#105F5B] px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50"
             >
               <RefreshCw className="h-4 w-4" />
               <span>Re-run extraction</span>
@@ -149,20 +168,8 @@ export default function DocumentReviewPage() {
         }
       />
 
-      {ext?.is_mock && (
-        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900 flex items-center gap-2">
-          <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" />
-          <span>
-            <strong>Sample AI output / Demo mode:</strong> Simulated deterministic extraction (
-            {ext.model_used}). Configure GEMINI_API_KEY and GEMINI_MODEL on the backend for live
-            Gemini extraction.
-          </span>
-        </div>
-      )}
-
-      {/* Two-pane layout */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* Left: Original PDF / Image Preview */}
+        {/* Left: Authenticated PDF / Image Preview */}
         <Card className="lg:col-span-6 p-4 flex flex-col">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div className="text-xs font-semibold text-[#192F36]">{doc.filename}</div>
@@ -191,7 +198,7 @@ export default function DocumentReviewPage() {
                   type="button"
                   onClick={() => setPreviewMode("file")}
                   className={`px-2.5 py-1 text-xs rounded-md font-medium ${
-                    previewMode === "file" ? "bg-white text-[#192F36] shadow-xs" : "text-[#73858A]"
+                    previewMode === "file" ? "bg-white text-[#192F36] shadow-xs" : "text-[#718389]"
                   }`}
                 >
                   PDF / Image
@@ -200,7 +207,7 @@ export default function DocumentReviewPage() {
                   type="button"
                   onClick={() => setPreviewMode("text")}
                   className={`px-2.5 py-1 text-xs rounded-md font-medium ${
-                    previewMode === "text" ? "bg-white text-[#192F36] shadow-xs" : "text-[#73858A]"
+                    previewMode === "text" ? "bg-white text-[#192F36] shadow-xs" : "text-[#718389]"
                   }`}
                 >
                   Extracted Text ({doc.page_count}p)
@@ -211,17 +218,21 @@ export default function DocumentReviewPage() {
 
           {previewMode === "file" ? (
             <div className="h-[540px] overflow-auto rounded-xl border border-[#E3ECE9] bg-[#F4F7F6]">
-              {doc.content_type === "application/pdf" ? (
+              {!blobUrl ? (
+                <div className="h-full flex items-center justify-center text-xs text-[#718389]">
+                  Loading secure document preview...
+                </div>
+              ) : doc.content_type === "application/pdf" ? (
                 <iframe
                   title={doc.filename}
-                  src={getDocumentContentUrl(doc.id)}
+                  src={blobUrl}
                   style={{ width: `${zoom}%`, height: `${zoom}%`, minHeight: "536px" }}
                   className="border-0 bg-white"
                 />
               ) : (
                 // eslint-disable-next-line @next/next/no-img-element
                 <img
-                  src={getDocumentContentUrl(doc.id)}
+                  src={blobUrl}
                   alt={doc.filename}
                   style={{ width: `${zoom}%` }}
                   className="object-contain mx-auto"
@@ -248,7 +259,7 @@ export default function DocumentReviewPage() {
         <Card className="lg:col-span-6 p-5 flex flex-col justify-between">
           <div>
             <div className="flex items-center justify-between mb-4">
-              <h2 className="text-xs font-semibold tracking-wider text-[#73858A] uppercase">
+              <h2 className="text-xs font-semibold tracking-wider text-[#718389] uppercase">
                 Extracted Fields
               </h2>
               {ext ? (
@@ -257,7 +268,7 @@ export default function DocumentReviewPage() {
                   label={ext.human_reviewed ? "Human reviewed" : "Awaiting confirmation"}
                 />
               ) : (
-                <StatusChip status="not_extracted" />
+                <StatusChip status={doc.processing_status} />
               )}
             </div>
 
@@ -266,7 +277,7 @@ export default function DocumentReviewPage() {
                 <p className="text-sm text-[#192F36] font-medium">
                   No AI extraction run yet for this document.
                 </p>
-                <p className="text-xs text-[#73858A]">
+                <p className="text-xs text-[#718389]">
                   Run extraction to classify the document and populate administrative metadata with
                   page/snippet evidence.
                 </p>
@@ -274,7 +285,7 @@ export default function DocumentReviewPage() {
                   type="button"
                   disabled={saving}
                   onClick={handleReExtract}
-                  className="rounded-xl bg-[#147D78] hover:bg-[#0F625F] px-4 py-2 text-xs font-semibold text-white"
+                  className="rounded-xl bg-[#147D78] hover:bg-[#105F5B] px-4 py-2 text-xs font-semibold text-white"
                 >
                   Run extraction now
                 </button>
@@ -288,23 +299,16 @@ export default function DocumentReviewPage() {
                     <div
                       key={field.key}
                       className={`rounded-xl border p-3.5 ${
-                        lowConfidence
-                          ? "border-amber-300 bg-amber-50/50"
-                          : "border-[#E3ECE9] bg-white"
+                        lowConfidence ? "border-amber-300 bg-amber-50/50" : "border-[#E3ECE9] bg-white"
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2 mb-1.5">
-                        <label
-                          htmlFor={`field-${field.key}`}
-                          className="text-xs font-medium text-[#73858A]"
-                        >
+                        <label htmlFor={`field-${field.key}`} className="text-xs font-medium text-[#718389]">
                           {field.label}
                         </label>
                         <span
                           className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                            lowConfidence
-                              ? "bg-amber-100 text-amber-900"
-                              : "bg-[#E7F4F0] text-[#0F625F]"
+                            lowConfidence ? "bg-amber-100 text-amber-900" : "bg-[#E7F4F0] text-[#105F5B]"
                           }`}
                         >
                           {pct}% {lowConfidence ? "• Low confidence" : ""}
@@ -324,10 +328,8 @@ export default function DocumentReviewPage() {
                         className="w-full rounded-lg border border-[#E3ECE9] bg-white px-3 py-1.5 text-sm font-medium text-[#192F36] focus:outline-none focus:ring-2 focus:ring-[#147D78]"
                       />
 
-                      <div className="mt-2 text-[11px] text-[#73858A] flex items-start gap-1.5">
-                        <span className="font-semibold text-[#147D78] shrink-0">
-                          p.{field.page}:
-                        </span>
+                      <div className="mt-2 text-[11px] text-[#718389] flex items-start gap-1.5">
+                        <span className="font-semibold text-[#147D78] shrink-0">p.{field.page}:</span>
                         <span className="italic">
                           {field.snippet || "No verbatim snippet matched; verify in preview."}
                         </span>
@@ -341,7 +343,7 @@ export default function DocumentReviewPage() {
 
           {ext && (
             <div className="mt-5 pt-4 border-t border-[#E3ECE9] space-y-3">
-              <p className="text-xs text-[#73858A]">
+              <p className="text-xs text-[#718389]">
                 Source evidence is shown with page and snippet. Human confirmation is mandatory.
               </p>
               <div className="flex flex-wrap gap-2">
@@ -349,7 +351,7 @@ export default function DocumentReviewPage() {
                   type="button"
                   disabled={saving}
                   onClick={() => handleReviewSubmit("confirm")}
-                  className="inline-flex items-center gap-2 rounded-xl bg-[#147D78] hover:bg-[#0F625F] px-4 py-2.5 text-sm font-semibold text-white min-h-[44px] disabled:opacity-50"
+                  className="inline-flex items-center gap-2 rounded-xl bg-[#147D78] hover:bg-[#105F5B] px-4 py-2.5 text-sm font-semibold text-white min-h-[44px] disabled:opacity-50"
                 >
                   <CheckCircle2 className="h-4 w-4" />
                   <span>Confirm selected fields</span>

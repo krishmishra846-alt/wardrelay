@@ -39,6 +39,7 @@ export interface UserContext {
   department: DepartmentName;
   hospital_id: string;
   hospital_name: string;
+  designation?: string;
 }
 
 export interface DischargeCase {
@@ -145,7 +146,7 @@ export interface TaskItem {
   assigned_to_name: string | null;
   priority: TaskPriority;
   status: TaskStatus;
-  due_at: string;
+  due_at: string | null;
   overdue: boolean;
   checklist_item_id: string | null;
   completion_note: string | null;
@@ -186,8 +187,33 @@ export interface ChecklistRule {
 export interface TeamMember {
   id: string;
   hospital_id: string;
+  user_id: string;
   name: string;
   email: string;
   role: Role;
   department: DepartmentName;
+  designation?: string;
+  status: "active" | "disabled";
+}
+
+export interface HospitalProfile {
+  id: string;
+  name: string;
+  slug: string;
+  organization_type: string;
+  location: string;
+  contact_email: string;
+  timezone: string;
+}
+
+export interface InvitationItem {
+  id: string;
+  hospital_id: string;
+  email: string;
+  role: Role;
+  department: DepartmentName;
+  invited_by_name: string;
+  token: string;
+  status: "pending" | "accepted" | "revoked";
+  created_at: string;
 }

@@ -40,7 +40,7 @@ export default function CaseDetailPage() {
   const [creatingTasks, setCreatingTasks] = useState(false);
 
   const load = () => {
-    apiFetch<CaseDetailPayload>(`/api/v1/cases/${caseId}`, {}, role)
+    apiFetch<CaseDetailPayload>(`/api/v1/cases/${caseId}`)
       .then((res) => {
         setData(res);
         setCopilotCaseCode(res.case.case_code);
@@ -66,20 +66,16 @@ export default function CaseDetailPage() {
     setCreatingTasks(true);
     try {
       for (const b of blockers) {
-        await apiFetch(
-          "/api/v1/tasks",
-          {
-            method: "POST",
-            body: JSON.stringify({
-              case_id: data.case.id,
-              title: `Resolve: ${b.title}`,
-              department: b.owner_department === "Documents" ? "Coordination" : b.owner_department,
-              priority: "high",
-              checklist_item_id: b.id,
-            }),
-          },
-          role
-        );
+        await apiFetch("/api/v1/tasks", {
+          method: "POST",
+          body: JSON.stringify({
+            case_id: data.case.id,
+            title: `Resolve: ${b.title}`,
+            department: b.owner_department === "Documents" ? "Coordination" : b.owner_department,
+            priority: "high",
+            checklist_item_id: b.id,
+          }),
+        });
       }
       toast(`Created ${blockers.length} department task(s) from blockers.`, "success");
       load();

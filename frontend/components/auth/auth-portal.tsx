@@ -1,11 +1,11 @@
 "use client";
 
 import React, { useState } from "react";
+import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Eye, EyeOff, MailCheck, ShieldAlert } from "lucide-react";
-import { ROLE_META, useRole } from "@/components/providers/role-provider";
+import { Eye, EyeOff, MailCheck, ShieldCheck } from "lucide-react";
+import { useRole } from "@/components/providers/role-provider";
 import { getSupabaseBrowserClient, isSupabaseConfigured } from "@/lib/supabase/client";
-import type { Role } from "@/types/wardrelay";
 
 interface AuthPortalProps {
   initialMode: "signin" | "signup";
@@ -14,7 +14,7 @@ interface AuthPortalProps {
 export function AuthPortal({ initialMode }: AuthPortalProps) {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { setRole, toast } = useRole();
+  const { refreshSession, toast } = useRole();
 
   const [mode, setMode] = useState<"signin" | "signup">(initialMode);
   const [animating, setAnimating] = useState(false);
@@ -27,10 +27,12 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
 
   // Create account state
   const [fullName, setFullName] = useState("");
-  const [department, setDepartment] = useState("Coordination");
+  const [hospitalName, setHospitalName] = useState("");
   const [signupEmail, setSignupEmail] = useState("");
   const [signupPassword, setSignupPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
   const [showSignupPw, setShowSignupPw] = useState(false);
+  const [acceptedTerms, setAcceptedTerms] = useState(false);
   const [verificationSent, setVerificationSent] = useState(false);
 
   const [loading, setLoading] = useState(false);
@@ -52,16 +54,14 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
   const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    if (!loginEmail.includes("@") || loginPassword.length < 4) {
+    if (!loginEmail.includes("@") || loginPassword.length < 6) {
       setErrorMsg("Enter a valid email address and password.");
       return;
     }
 
     const supabase = getSupabaseBrowserClient();
     if (!supabase) {
-      setErrorMsg(
-        "Supabase URL is not configured. Use the Demo Judge Login panel below to enter immediately."
-      );
+      setErrorMsg("Authentication service is not configured. Contact your system administrator.");
       return;
     }
 
@@ -75,10 +75,12 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
         setErrorMsg(error.message);
         return;
       }
-      toast("Signed in with Supabase Auth.", "success");
-      router.push("/app/dashboard");
+      await refreshSession();
+      toast("Signed in successfully.", "success");
+      const next = searchParams.get("next") || "/app/dashboard";
+      router.push(next);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Sign in failed");
+      setErrorMsg(err instanceof Error ? err.message : "Sign in failed.");
     } finally {
       setLoading(false);
     }
@@ -87,16 +89,26 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
   const handleSignup = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    if (!fullName.trim() || !signupEmail.includes("@") || signupPassword.length < 6) {
-      setErrorMsg("Enter your full name, valid email, and a password (min 6 characters).");
+    if (!fullName.trim() || !hospitalName.trim() || !signupEmail.includes("@")) {
+      setErrorMsg("Full name, hospital/organization name, and a valid work email are required.");
+      return;
+    }
+    if (signupPassword.length < 6) {
+      setErrorMsg("Password must be at least 6 characters.");
+      return;
+    }
+    if (signupPassword !== confirmPassword) {
+      setErrorMsg("Passwords do not match.");
+      return;
+    }
+    if (!acceptedTerms) {
+      setErrorMsg("Please accept the workspace terms and administrative scope notice.");
       return;
     }
 
     const supabase = getSupabaseBrowserClient();
     if (!supabase) {
-      setErrorMsg(
-        "Supabase Auth is not configured. Use the Demo Judge Login panel below to explore immediately."
-      );
+      setErrorMsg("Authentication service is not configured. Contact your system administrator.");
       return;
     }
 
@@ -106,10 +118,10 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
         email: signupEmail.trim(),
         password: signupPassword,
         options: {
-          emailRedirectTo: `${window.location.origin}/auth/callback`,
+          emailRedirectTo: `${window.location.origin}/auth/callback?next=/onboarding`,
           data: {
             full_name: fullName.trim(),
-            requested_department: department,
+            hospital_name: hospitalName.trim(),
           },
         },
       });
@@ -118,14 +130,15 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
         return;
       }
       if (data.session) {
-        toast("Account created and signed in.", "success");
-        router.push("/app/dashboard");
+        await refreshSession();
+        toast("Account created. Complete hospital onboarding.", "success");
+        router.push("/onboarding");
       } else {
         setVerificationSent(true);
         toast("Verification email sent. Check your inbox.", "success");
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Sign up failed");
+      setErrorMsg(err instanceof Error ? err.message : "Registration failed.");
     } finally {
       setLoading(false);
     }
@@ -135,9 +148,7 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
     setErrorMsg(null);
     const supabase = getSupabaseBrowserClient();
     if (!supabase) {
-      setErrorMsg(
-        "Google / Gmail login requires Supabase Auth configuration. Use Demo Judge Login below."
-      );
+      setErrorMsg("Authentication service is not configured.");
       return;
     }
     const { error } = await supabase.auth.signInWithOAuth({
@@ -149,18 +160,11 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
     if (error) setErrorMsg(error.message);
   };
 
-  const handleDemoRole = (role: Role) => {
-    setRole(role);
-    toast(`Entered Demo Judge workspace as ${ROLE_META[role].label}`, "success");
-    router.push("/app/dashboard");
-  };
-
   const isSignup = mode === "signup";
 
   return (
-    <div className="min-h-screen bg-[#F4F7F6] flex flex-col items-center justify-center p-4 sm:p-6 gap-5">
-      {/* Unified Animated Split-Screen Card */}
-      <div className="relative w-full max-w-[960px] md:h-[580px] rounded-[28px] border border-[#E3ECE9] bg-white shadow-[0_20px_50px_rgba(15,98,95,0.08)] overflow-hidden">
+    <div className="min-h-screen bg-[#F4F7F6] flex flex-col items-center justify-center p-4 sm:p-6">
+      <div className="relative w-full max-w-[960px] md:h-[620px] rounded-[28px] border border-[#E3ECE9] bg-white shadow-[0_20px_50px_rgba(15,98,95,0.08)] overflow-hidden">
         {/* Mobile mode switch */}
         <div className="flex md:hidden items-center justify-between px-5 py-3.5 bg-[#0F625F] text-white">
           <div className="flex items-center gap-2 font-semibold text-sm">
@@ -191,11 +195,11 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
           </div>
         </div>
 
-        {/* Forms Layer (2-column grid on desktop: Left = Create Account, Right = Sign In) */}
+        {/* Forms Layer */}
         <div className="grid grid-cols-1 md:grid-cols-2 h-full">
-          {/* LEFT SLOT: Create Account Form */}
+          {/* LEFT SLOT: Create Account */}
           <div
-            className={`p-6 sm:p-10 flex flex-col justify-center transition-all duration-500 ${
+            className={`p-6 sm:p-9 flex flex-col justify-center transition-all duration-500 ${
               isSignup
                 ? "opacity-100 translate-x-0 pointer-events-auto"
                 : "hidden md:flex md:opacity-0 md:-translate-x-6 md:pointer-events-none"
@@ -205,11 +209,11 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
               <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-6 space-y-3">
                 <div className="flex items-center gap-2 text-emerald-900 font-semibold text-base">
                   <MailCheck className="h-5 w-5 text-emerald-700" />
-                  <span>Verify your email</span>
+                  <span>Verify your email address</span>
                 </div>
                 <p className="text-sm text-emerald-900/90">
-                  We sent a verification link to <strong>{signupEmail}</strong>. Click it to
-                  activate your account, then sign in.
+                  We sent a verification link to <strong>{signupEmail}</strong>. Open the link to
+                  verify your email and continue to hospital workspace onboarding.
                 </p>
                 <button
                   type="button"
@@ -219,19 +223,17 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
                   }}
                   className="rounded-xl bg-[#147D78] hover:bg-[#105F5B] px-4 py-2.5 text-sm font-semibold text-white"
                 >
-                  Go to Sign in
+                  Return to Sign in
                 </button>
               </div>
             ) : (
               <div>
                 <h2 className="text-2xl font-semibold text-[#192F36]">Create account</h2>
                 <p className="text-xs text-[#718389] mt-1">
-                  {supabaseReady
-                    ? "Verify your email or continue with Google (Gmail)."
-                    : "Email verification ready with Supabase Auth."}
+                  Register your staff account and set up your hospital workspace.
                 </p>
 
-                <form onSubmit={handleSignup} className="mt-5 space-y-3">
+                <form onSubmit={handleSignup} className="mt-4 space-y-2.5">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <div>
                       <label htmlFor="su-name" className="block text-xs font-medium text-[#192F36] mb-1">
@@ -242,66 +244,89 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
                         type="text"
                         value={fullName}
                         onChange={(e) => setFullName(e.target.value)}
-                        placeholder="Maya Patil"
-                        className="w-full rounded-xl border border-[#E3ECE9] bg-[#F4F7F6]/60 px-3.5 py-2.5 text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#147D78]"
+                        placeholder="Dr. Ananya Rao"
+                        className="w-full rounded-xl border border-[#E3ECE9] bg-[#F4F7F6]/60 px-3 py-2 text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#147D78]"
                       />
                     </div>
                     <div>
-                      <label htmlFor="su-dept" className="block text-xs font-medium text-[#192F36] mb-1">
-                        Department
+                      <label htmlFor="su-hosp" className="block text-xs font-medium text-[#192F36] mb-1">
+                        Hospital / organization
                       </label>
-                      <select
-                        id="su-dept"
-                        value={department}
-                        onChange={(e) => setDepartment(e.target.value)}
-                        className="w-full rounded-xl border border-[#E3ECE9] bg-[#F4F7F6]/60 px-3 py-2.5 text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#147D78]"
-                      >
-                        <option value="Coordination">Coordination</option>
-                        <option value="Nursing">Nursing</option>
-                        <option value="Pharmacy">Pharmacy</option>
-                        <option value="Billing">Billing</option>
-                        <option value="Clinician">Clinician</option>
-                      </select>
+                      <input
+                        id="su-hosp"
+                        type="text"
+                        value={hospitalName}
+                        onChange={(e) => setHospitalName(e.target.value)}
+                        placeholder="City Care Hospital"
+                        className="w-full rounded-xl border border-[#E3ECE9] bg-[#F4F7F6]/60 px-3 py-2 text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#147D78]"
+                      />
                     </div>
                   </div>
 
                   <div>
                     <label htmlFor="su-email" className="block text-xs font-medium text-[#192F36] mb-1">
-                      Work or Gmail address
+                      Work email
                     </label>
                     <input
                       id="su-email"
                       type="email"
                       value={signupEmail}
                       onChange={(e) => setSignupEmail(e.target.value)}
-                      placeholder="you@gmail.com"
-                      className="w-full rounded-xl border border-[#E3ECE9] bg-[#F4F7F6]/60 px-3.5 py-2.5 text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#147D78]"
+                      placeholder="name@hospital.org"
+                      className="w-full rounded-xl border border-[#E3ECE9] bg-[#F4F7F6]/60 px-3 py-2 text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#147D78]"
                     />
                   </div>
 
-                  <div>
-                    <label htmlFor="su-pw" className="block text-xs font-medium text-[#192F36] mb-1">
-                      Password
-                    </label>
-                    <div className="relative">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label htmlFor="su-pw" className="block text-xs font-medium text-[#192F36] mb-1">
+                        Password
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="su-pw"
+                          type={showSignupPw ? "text" : "password"}
+                          value={signupPassword}
+                          onChange={(e) => setSignupPassword(e.target.value)}
+                          placeholder="Min 6 chars"
+                          className="w-full rounded-xl border border-[#E3ECE9] bg-[#F4F7F6]/60 pl-3 pr-14 py-2 text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#147D78]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowSignupPw((v) => !v)}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] font-semibold text-[#718389] hover:text-[#147D78]"
+                        >
+                          {showSignupPw ? "HIDE" : "SHOW"}
+                        </button>
+                      </div>
+                    </div>
+                    <div>
+                      <label htmlFor="su-pw2" className="block text-xs font-medium text-[#192F36] mb-1">
+                        Confirm password
+                      </label>
                       <input
-                        id="su-pw"
+                        id="su-pw2"
                         type={showSignupPw ? "text" : "password"}
-                        value={signupPassword}
-                        onChange={(e) => setSignupPassword(e.target.value)}
-                        placeholder="Min 6 characters"
-                        className="w-full rounded-xl border border-[#E3ECE9] bg-[#F4F7F6]/60 pl-3.5 pr-16 py-2.5 text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#147D78]"
+                        value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        placeholder="Repeat"
+                        className="w-full rounded-xl border border-[#E3ECE9] bg-[#F4F7F6]/60 px-3 py-2 text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#147D78]"
                       />
-                      <button
-                        type="button"
-                        onClick={() => setShowSignupPw((v) => !v)}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-semibold tracking-wider text-[#718389] hover:text-[#147D78] flex items-center gap-1"
-                      >
-                        {showSignupPw ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                        <span>{showSignupPw ? "HIDE" : "SHOW"}</span>
-                      </button>
                     </div>
                   </div>
+
+                  <label className="flex items-start gap-2 text-xs text-[#718389] cursor-pointer pt-0.5">
+                    <input
+                      type="checkbox"
+                      checked={acceptedTerms}
+                      onChange={(e) => setAcceptedTerms(e.target.checked)}
+                      className="mt-0.5 rounded border-[#E3ECE9] text-[#147D78] focus:ring-[#147D78]"
+                    />
+                    <span>
+                      I accept the terms and understand WardRelay coordinates administrative
+                      readiness only (no autonomous clinical decisions).
+                    </span>
+                  </label>
 
                   {errorMsg && isSignup && (
                     <p className="animate-shake rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
@@ -311,8 +336,8 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
 
                   <button
                     type="submit"
-                    disabled={loading}
-                    className="w-full min-h-[44px] rounded-xl bg-[#147D78] hover:bg-[#105F5B] text-white text-sm font-semibold shadow-xs transition-all active:scale-[0.99] disabled:opacity-60"
+                    disabled={loading || !supabaseReady}
+                    className="w-full min-h-[42px] rounded-xl bg-[#147D78] hover:bg-[#105F5B] text-white text-sm font-semibold transition-all disabled:opacity-60"
                   >
                     {loading ? "Creating account..." : "Create account"}
                   </button>
@@ -321,15 +346,16 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
                 <button
                   type="button"
                   onClick={handleGoogleAuth}
-                  className="mt-2.5 w-full min-h-[42px] rounded-xl border border-[#E3ECE9] bg-white hover:bg-[#F0F8F5] px-4 text-xs font-semibold text-[#192F36] flex items-center justify-center gap-2 transition-colors"
+                  disabled={!supabaseReady}
+                  className="mt-2 w-full min-h-[40px] rounded-xl border border-[#E3ECE9] bg-white hover:bg-[#F0F8F5] px-4 text-xs font-semibold text-[#192F36] flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
                 >
                   <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-[#E7F4F0] text-[11px] font-bold text-[#147D78]">
                     G
                   </span>
-                  <span>Sign up with Google (Gmail)</span>
+                  <span>Continue with Google</span>
                 </button>
 
-                <p className="mt-4 text-center text-xs text-[#718389]">
+                <p className="mt-3 text-center text-xs text-[#718389]">
                   Already have an account?{" "}
                   <button
                     type="button"
@@ -343,7 +369,7 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
             )}
           </div>
 
-          {/* RIGHT SLOT: Sign In Form */}
+          {/* RIGHT SLOT: Sign In */}
           <div
             className={`p-6 sm:p-10 flex flex-col justify-center transition-all duration-500 ${
               !isSignup
@@ -352,10 +378,16 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
             }`}
           >
             <div>
-              <h2 className="text-2xl font-semibold text-[#192F36]">Sign in</h2>
+              <h2 className="text-2xl font-semibold text-[#192F36]">Welcome back</h2>
               <p className="text-xs text-[#718389] mt-1">
-                Sign in with your verified hospital email or Google (Gmail).
+                Sign in to your WardRelay hospital workspace.
               </p>
+
+              {!supabaseReady && (
+                <div className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+                  Supabase authentication is not configured. Check environment variables.
+                </div>
+              )}
 
               <form onSubmit={handleSignIn} className="mt-5 space-y-3.5">
                 <div>
@@ -367,7 +399,7 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
                     type="email"
                     value={loginEmail}
                     onChange={(e) => setLoginEmail(e.target.value)}
-                    placeholder="you@gmail.com"
+                    placeholder="name@hospital.org"
                     className="w-full rounded-xl border border-[#E3ECE9] bg-[#F4F7F6]/60 px-3.5 py-2.5 text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#147D78]"
                   />
                 </div>
@@ -406,9 +438,12 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
                     />
                     <span>Remember session</span>
                   </label>
-                  <span className="text-[#147D78] font-medium">
-                    {supabaseReady ? "Supabase Auth" : "Demo Ready"}
-                  </span>
+                  <Link
+                    href="/forgot-password"
+                    className="text-[#147D78] font-medium hover:underline"
+                  >
+                    Forgot password?
+                  </Link>
                 </div>
 
                 {errorMsg && !isSignup && (
@@ -419,8 +454,8 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
 
                 <button
                   type="submit"
-                  disabled={loading}
-                  className="w-full min-h-[44px] rounded-xl bg-[#147D78] hover:bg-[#105F5B] text-white text-sm font-semibold shadow-xs transition-all active:scale-[0.99] disabled:opacity-60"
+                  disabled={loading || !supabaseReady}
+                  className="w-full min-h-[44px] rounded-xl bg-[#147D78] hover:bg-[#105F5B] text-white text-sm font-semibold transition-all disabled:opacity-60"
                 >
                   {loading ? "Signing in..." : "Sign in"}
                 </button>
@@ -429,12 +464,13 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
               <button
                 type="button"
                 onClick={handleGoogleAuth}
-                className="mt-3 w-full min-h-[42px] rounded-xl border border-[#E3ECE9] bg-white hover:bg-[#F0F8F5] px-4 text-xs font-semibold text-[#192F36] flex items-center justify-center gap-2 transition-colors"
+                disabled={!supabaseReady}
+                className="mt-3 w-full min-h-[42px] rounded-xl border border-[#E3ECE9] bg-white hover:bg-[#F0F8F5] px-4 text-xs font-semibold text-[#192F36] flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
               >
                 <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-[#E7F4F0] text-[11px] font-bold text-[#147D78]">
                   G
                 </span>
-                <span>Sign in with Google (Gmail)</span>
+                <span>Sign in with Google</span>
               </button>
 
               <p className="mt-4 text-center text-xs text-[#718389]">
@@ -465,18 +501,13 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
             borderBottomLeftRadius: isSignup ? (animating ? "180px" : "120px") : "0px",
           }}
         >
-          {/* Decorative translucent 3D-style spheres inspired by the video */}
           <div
             className="pointer-events-none absolute -bottom-14 -left-10 h-56 w-56 rounded-full opacity-35"
-            style={{
-              background: "radial-gradient(circle at 30% 30%, #4FD1C5, #0F625F 70%)",
-            }}
+            style={{ background: "radial-gradient(circle at 30% 30%, #4FD1C5, #0F625F 70%)" }}
           />
           <div
             className="pointer-events-none absolute top-16 -right-12 h-36 w-36 rounded-full opacity-25"
-            style={{
-              background: "radial-gradient(circle at 35% 35%, #81E6D9, #105F5B 75%)",
-            }}
+            style={{ background: "radial-gradient(circle at 35% 35%, #81E6D9, #105F5B 75%)" }}
           />
 
           <div className={`relative z-10 flex items-center gap-2.5 ${isSignup ? "justify-end" : ""}`}>
@@ -490,14 +521,14 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
             {isSignup ? (
               <>
                 <h1 className="text-3xl font-bold tracking-tight uppercase leading-tight">
-                  Hello, Friend
+                  Start Your Workspace
                 </h1>
                 <p className="mt-2 text-xs font-semibold tracking-widest uppercase text-[#E7F4F0]/90">
-                  Start your discharge workflow
+                  Verified Hospital Onboarding
                 </p>
                 <p className="mt-3 text-sm text-[#E7F4F0]/85 leading-relaxed">
                   Align nursing, pharmacy, billing, and clinicians with source-backed checklists and
-                  verified human handoffs.
+                  auditable human handoffs.
                 </p>
               </>
             ) : (
@@ -517,40 +548,9 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
           </div>
 
           <div className="relative z-10 rounded-xl bg-white/10 border border-white/15 px-3.5 py-2 text-[11px] text-[#E7F4F0] flex items-center gap-2">
-            <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-            <span>DEMO DATA — NOT FOR CLINICAL USE</span>
+            <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+            <span>Administrative readiness workflow • Human review required</span>
           </div>
-        </div>
-      </div>
-
-      {/* Separate Demo Judge Login Panel */}
-      <div className="w-full max-w-[960px] rounded-3xl border border-[#CFE5DF] bg-[#F0F8F5] p-5 sm:p-6 shadow-xs">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
-          <div>
-            <span className="inline-flex items-center rounded-full bg-[#147D78] px-2.5 py-0.5 text-[11px] font-semibold text-white">
-              DEMO JUDGE LOGIN
-            </span>
-            <h3 className="text-base font-semibold text-[#192F36] mt-1.5">
-              One-click role access — no account required for judging
-            </h3>
-            <p className="text-xs text-[#718389]">
-              Opens the seeded synthetic demo workspace with server-enforced role permissions.
-            </p>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-          {(Object.keys(ROLE_META) as Role[]).map((r) => (
-            <button
-              key={r}
-              type="button"
-              onClick={() => handleDemoRole(r)}
-              className="min-h-[48px] rounded-xl border border-[#E3ECE9] bg-white hover:border-[#147D78] hover:bg-[#E7F4F0]/50 px-3 py-2 text-left transition-all hover:-translate-y-0.5"
-            >
-              <div className="text-xs font-semibold text-[#192F36]">{ROLE_META[r].label}</div>
-              <div className="text-[11px] text-[#718389]">{ROLE_META[r].department}</div>
-            </button>
-          ))}
         </div>
       </div>
     </div>

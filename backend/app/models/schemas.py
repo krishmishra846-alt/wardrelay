@@ -104,8 +104,8 @@ class DocumentExtraction(BaseModel):
     facility_name: Optional[str] = None
     signature_marker: SignatureMarker = SignatureMarker.unclear
     fields: List[ExtractedField] = Field(default_factory=list)
-    is_mock: bool = True
-    model_used: str = "demo-deterministic-fixture"
+    is_mock: bool = False
+    model_used: str
     human_reviewed: bool = False
     reviewed_by: Optional[str] = None
     reviewed_at: Optional[str] = None
@@ -141,7 +141,7 @@ class ChecklistRule(BaseModel):
     hospital_id: str
     title: str
     description: str
-    requirement_type: str = "document_present"  # document_present | attestation | billing_settlement | packet_check
+    requirement_type: str = "document_present"
     document_type: Optional[DocumentType] = None
     owner_department: DepartmentName
     required: bool = True
@@ -156,8 +156,8 @@ class CaseChecklistItem(BaseModel):
     case_id: str
     rule_id: str
     title: str
-    description: str
-    requirement_type: str
+    description: str = ""
+    requirement_type: str = "document_present"
     document_type: Optional[DocumentType] = None
     owner_department: DepartmentName
     required: bool = True
@@ -175,7 +175,7 @@ class TaskItem(BaseModel):
     id: str
     hospital_id: str
     case_id: str
-    case_code: str
+    case_code: str = ""
     title: str
     description: Optional[str] = None
     department: DepartmentName
@@ -183,7 +183,7 @@ class TaskItem(BaseModel):
     assigned_to_name: Optional[str] = None
     priority: TaskPriority = TaskPriority.normal
     status: TaskStatus = TaskStatus.todo
-    due_at: str
+    due_at: Optional[str] = None
     overdue: bool = False
     checklist_item_id: Optional[str] = None
     completion_note: Optional[str] = None
@@ -197,10 +197,10 @@ class ReviewEvent(BaseModel):
     id: str
     hospital_id: str
     case_id: str
-    action: str  # acknowledged | returned
+    action: str
     reason: Optional[str] = None
     actor_id: str
-    actor_name: str
+    actor_name: str = ""
     actor_role: Role
     created_at: str
 
@@ -238,10 +238,48 @@ class DischargeCase(BaseModel):
 class TeamMember(BaseModel):
     id: str
     hospital_id: str
+    user_id: str
     name: str
     email: str
     role: Role
     department: DepartmentName
+    designation: str = ""
+    status: str = "active"
+
+
+class HospitalProfile(BaseModel):
+    id: str
+    name: str
+    slug: str
+    organization_type: str = "General Hospital"
+    location: str = ""
+    contact_email: str = ""
+    timezone: str = "Asia/Kolkata"
+
+
+class InvitationItem(BaseModel):
+    id: str
+    hospital_id: str
+    email: str
+    role: Role
+    department: DepartmentName
+    invited_by_name: str
+    token: str
+    status: str
+    created_at: str
+
+
+class AuthIdentity(BaseModel):
+    user_id: str
+    email: str
+    name: str
+    email_verified: bool
+    onboarded: bool = False
+    hospital_id: Optional[str] = None
+    hospital_name: Optional[str] = None
+    role: Optional[Role] = None
+    department: Optional[DepartmentName] = None
+    designation: str = ""
 
 
 class UserContext(BaseModel):
@@ -252,15 +290,41 @@ class UserContext(BaseModel):
     department: DepartmentName
     hospital_id: str
     hospital_name: str
+    designation: str = ""
 
 
-# Request / Response models
+class OnboardingRequest(BaseModel):
+    hospital_name: str = Field(min_length=2, max_length=120)
+    organization_type: str = Field(default="General Hospital", max_length=80)
+    location: str = Field(default="", max_length=120)
+    contact_email: str = Field(min_length=3, max_length=120)
+    timezone: str = Field(default="Asia/Kolkata", max_length=60)
+    admin_full_name: str = Field(min_length=2, max_length=100)
+    designation: str = Field(default="Hospital Administrator", max_length=80)
+    contact_phone: str = Field(default="", max_length=40)
+    use_default_checklist: bool = True
+
+
+class HospitalProfileUpdateRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    organization_type: Optional[str] = None
+    location: Optional[str] = None
+    contact_email: Optional[str] = None
+    timezone: Optional[str] = None
+
+
+class CreateInvitationRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=160)
+    role: Role
+    department: DepartmentName
+
+
 class CreateCaseRequest(BaseModel):
     patient_display_name: str = Field(min_length=2, max_length=120)
-    patient_code: str = Field(min_length=3, max_length=40)
+    patient_code: str = Field(min_length=2, max_length=40)
     ward: str = Field(min_length=1, max_length=60)
     bed: str = Field(min_length=1, max_length=30)
-    admission_reference: str = Field(min_length=3, max_length=60)
+    admission_reference: str = Field(min_length=2, max_length=60)
     assigned_coordinator: str = Field(min_length=2, max_length=80)
 
 
@@ -319,8 +383,9 @@ class UpdateChecklistRuleRequest(BaseModel):
 
 
 class UpdateMemberRoleRequest(BaseModel):
-    role: Role
+    role: Optional[Role] = None
     department: Optional[DepartmentName] = None
+    status: Optional[str] = Field(default=None, pattern="^(active|disabled)$")
 
 
 class AIAssistRequest(BaseModel):

@@ -52,9 +52,7 @@ function CasesDirectoryInner() {
     params.set("page_size", "10");
 
     apiFetch<{ items: DischargeCase[]; total: number }>(
-      `/api/v1/cases?${params.toString()}`,
-      {},
-      role
+      `/api/v1/cases?${params.toString()}`
     )
       .then((res) => {
         if (active) {

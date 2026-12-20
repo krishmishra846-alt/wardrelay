@@ -21,7 +21,7 @@ export default function DocumentsIndexPage() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    apiFetch<CaseDocument[]>("/api/v1/documents", {}, role)
+    apiFetch<CaseDocument[]>("/api/v1/documents")
       .then((res) => setDocs(res))
       .catch(() => setDocs([]))
       .finally(() => setLoading(false));

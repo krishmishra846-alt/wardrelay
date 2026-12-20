@@ -5,7 +5,6 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
   Activity,
-  AlertTriangle,
   BarChart3,
   Bell,
   CheckSquare,
@@ -20,13 +19,13 @@ import {
   Search,
   Send,
   Settings,
-  ShieldAlert,
+  ShieldCheck,
   Sparkles,
   X,
 } from "lucide-react";
 import { ROLE_META, useRole } from "@/components/providers/role-provider";
-import { apiFetch, clearStoredDemoRole } from "@/lib/api/client";
-import type { Role } from "@/types/wardrelay";
+import { apiFetch } from "@/lib/api/client";
+import type { DischargeCase } from "@/types/wardrelay";
 
 const NAV_GROUPS = [
   {
@@ -72,7 +71,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const {
     role,
     user,
-    setRole,
+    authLoading,
+    signOut,
     toast,
     copilotOpen,
     setCopilotOpen,
@@ -85,24 +85,33 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifData, setNotifData] = useState<NotificationSummary["needs_attention"] | null>(null);
+  const [casesList, setCasesList] = useState<DischargeCase[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [copilotPrompt, setCopilotPrompt] = useState("");
   const [copilotLoading, setCopilotLoading] = useState(false);
   const [copilotMessages, setCopilotMessages] = useState<
-    { role: "user" | "assistant"; text: string; isMock?: boolean; refused?: boolean }[]
+    { role: "user" | "assistant"; text: string; refused?: boolean }[]
   >([
     {
       role: "assistant",
       text: "Ask me to summarize administrative blockers, explain checklist status, or point to supporting document evidence. I do not provide medical diagnosis or discharge authorization.",
-      isMock: true,
     },
   ]);
 
   useEffect(() => {
-    apiFetch<NotificationSummary>("/api/v1/dashboard/summary?range_days=today", {}, role)
+    if (!user) return;
+    apiFetch<NotificationSummary>("/api/v1/dashboard/summary?range_days=today")
       .then((res) => setNotifData(res.needs_attention))
       .catch(() => {});
-  }, [role, pathname]);
+    apiFetch<{ items: DischargeCase[] }>("/api/v1/cases?page_size=20")
+      .then((res) => {
+        setCasesList(res.items);
+        if (!copilotCaseCode && res.items.length > 0) {
+          setCopilotCaseCode(res.items[0].case_code);
+        }
+      })
+      .catch(() => {});
+  }, [user, pathname, copilotCaseCode, setCopilotCaseCode]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -133,26 +142,21 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       const res = await apiFetch<{
         reply: string;
         refused: boolean;
-        is_mock: boolean;
+        configured: boolean;
         model_used: string;
-      }>(
-        "/api/v1/ai/assist",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            case_id: copilotCaseCode || "WR-26018",
-            prompt,
-          }),
-        },
-        role
-      );
+      }>("/api/v1/ai/assist", {
+        method: "POST",
+        body: JSON.stringify({
+          case_id: copilotCaseCode || undefined,
+          prompt,
+        }),
+      });
       setCopilotMessages((prev) => [
         ...prev,
         {
           role: "assistant",
           text: res.reply,
-          isMock: res.is_mock,
-          refused: res.refused,
+          refused: res.refused || !res.configured,
         },
       ]);
     } catch (err) {
@@ -161,6 +165,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       setCopilotLoading(false);
     }
   };
+
+  if (authLoading || !user) {
+    return (
+      <div className="min-h-screen bg-[#F4F7F6] flex items-center justify-center p-6">
+        <div className="rounded-2xl border border-[#E3ECE9] bg-white px-6 py-4 text-sm text-[#718389]">
+          Verifying workspace session...
+        </div>
+      </div>
+    );
+  }
 
   const totalNotifs =
     (notifData?.overdue_tasks || 0) + (notifData?.documents_needing_review || 0);
@@ -174,7 +188,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         }`}
       >
         <div>
-          {/* Brand */}
           <div className="flex items-center justify-between px-4 py-4 border-b border-[#E3ECE9]">
             <Link href="/app/dashboard" className="flex items-center gap-2.5 min-w-0">
               <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#147D78] text-white font-bold text-base shrink-0">
@@ -199,16 +212,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 title={isCompact ? "Expand sidebar" : "Collapse sidebar"}
                 className="rounded-lg p-1.5 text-[#718389] hover:bg-[#F0F8F5] hover:text-[#192F36] transition-colors"
               >
-                {isCompact ? (
-                  <PanelLeftOpen className="h-4 w-4" />
-                ) : (
-                  <PanelLeftClose className="h-4 w-4" />
-                )}
+                {isCompact ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
               </button>
             )}
           </div>
 
-          {/* Workspace selector */}
           {!isCompact && (
             <div className="px-4 py-3">
               <div className="rounded-xl border border-[#E3ECE9] bg-[#F4F7F6] px-3 py-2.5 flex items-center gap-2.5">
@@ -217,13 +225,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   <div className="text-xs font-semibold text-[#192F36] truncate">
                     {user.hospital_name}
                   </div>
-                  <div className="text-[11px] text-[#718389]">Demo workspace</div>
+                  <div className="text-[11px] text-[#718389]">{user.department}</div>
                 </div>
               </div>
             </div>
           )}
 
-          {/* Navigation groups */}
           <nav aria-label="Primary navigation" className="px-3 space-y-5 mt-2">
             {NAV_GROUPS.map((group) => (
               <div key={group.label}>
@@ -268,7 +275,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </nav>
         </div>
 
-        {/* Signed-in profile */}
         <div className="border-t border-[#E3ECE9] p-3">
           <Link
             href="/app/settings"
@@ -278,7 +284,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             }`}
           >
             <div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#E7F4F0] text-xs font-semibold text-[#105F5B] shrink-0">
-              {user.name.slice(0, 1)}
+              {user.name.slice(0, 1).toUpperCase()}
             </div>
             {!isCompact && (
               <div className="min-w-0 flex-1">
@@ -296,23 +302,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-screen flex bg-[#F4F7F6] text-[#192F36]">
-      {/* Desktop persistent collapsible sidebar */}
       <aside className="hidden lg:block shrink-0 sticky top-0 h-screen">{renderSidebar(false)}</aside>
 
-      {/* Mobile slide-over drawer */}
       {mobileNavOpen && (
         <div className="fixed inset-0 z-50 flex lg:hidden">
-          <div
-            className="fixed inset-0 bg-black/30 backdrop-blur-[1px]"
-            onClick={() => setMobileNavOpen(false)}
-          />
+          <div className="fixed inset-0 bg-black/30" onClick={() => setMobileNavOpen(false)} />
           <div className="relative z-10 h-full">{renderSidebar(true)}</div>
         </div>
       )}
 
-      {/* Main column */}
       <div className="flex-1 flex flex-col min-w-0 pb-16 lg:pb-0">
-        {/* Top bar */}
         <header className="sticky top-0 z-30 border-b border-[#E3ECE9] bg-white/95 backdrop-blur-sm px-4 sm:px-6 py-3">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 flex-1 max-w-md">
@@ -330,8 +329,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   type="search"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search cases, patient code, tasks..."
-                  className="w-full rounded-xl border border-[#E3ECE9] bg-[#F4F7F6] pl-9 pr-3 py-2 text-sm text-[#192F36] placeholder:text-[#718389] focus:outline-none focus:ring-2 focus:ring-[#147D78] transition-shadow"
+                  placeholder="Search cases, patient code, ward..."
+                  className="w-full rounded-xl border border-[#E3ECE9] bg-[#F4F7F6] pl-9 pr-3 py-2 text-sm text-[#192F36] placeholder:text-[#718389] focus:outline-none focus:ring-2 focus:ring-[#147D78]"
                 />
               </form>
             </div>
@@ -346,7 +345,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <span>AI Copilot</span>
               </button>
 
-              {/* Notifications popover */}
               <div className="relative">
                 <button
                   type="button"
@@ -355,7 +353,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     setProfileMenuOpen(false);
                   }}
                   aria-label="Notifications"
-                  className="relative flex h-10 w-10 items-center justify-center rounded-full border border-[#E3ECE9] bg-white text-[#192F36] hover:bg-[#F0F8F5] transition-colors"
+                  className="relative flex h-10 w-10 items-center justify-center rounded-full border border-[#E3ECE9] bg-white text-[#192F36] hover:bg-[#F0F8F5]"
                 >
                   <Bell className="h-4 w-4" />
                   {totalNotifs > 0 && (
@@ -369,7 +367,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   <div className="animate-stagger-in absolute right-0 mt-2 w-80 rounded-2xl border border-[#E3ECE9] bg-white/95 backdrop-blur-md p-3 shadow-lg z-40">
                     <div className="flex items-center justify-between pb-2 border-b border-[#E3ECE9]">
                       <span className="text-xs font-semibold text-[#192F36]">
-                        Attention Queue ({totalNotifs})
+                        Notifications ({totalNotifs})
                       </span>
                       <button
                         type="button"
@@ -385,7 +383,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                           key={t.id}
                           href="/app/tasks"
                           onClick={() => setNotifOpen(false)}
-                          className="block rounded-xl p-2.5 hover:bg-[#F0F8F5] transition-colors"
+                          className="block rounded-xl p-2.5 hover:bg-[#F0F8F5]"
                         >
                           <div className="text-xs font-semibold text-red-800">{t.title}</div>
                           <div className="text-[11px] text-[#718389]">
@@ -398,7 +396,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                           key={d.id}
                           href={`/app/documents/${d.id}/review`}
                           onClick={() => setNotifOpen(false)}
-                          className="block rounded-xl p-2.5 hover:bg-[#F0F8F5] transition-colors"
+                          className="block rounded-xl p-2.5 hover:bg-[#F0F8F5]"
                         >
                           <div className="text-xs font-semibold text-amber-800">
                             Review extraction: {d.filename}
@@ -409,8 +407,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                         </Link>
                       ))}
                       {totalNotifs === 0 && (
-                        <div className="py-4 text-center text-xs text-[#718389]">
-                          All caught up — no overdue tasks or unreviewed documents.
+                        <div className="py-5 text-center text-xs text-[#718389]">
+                          You&apos;re all caught up.
                         </div>
                       )}
                     </div>
@@ -418,7 +416,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 )}
               </div>
 
-              {/* Role & Profile menu */}
               <div className="relative">
                 <button
                   type="button"
@@ -426,10 +423,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     setProfileMenuOpen((v) => !v);
                     setNotifOpen(false);
                   }}
-                  className="flex items-center gap-2 rounded-full border border-[#E3ECE9] bg-white px-2.5 py-1.5 text-xs font-medium text-[#192F36] hover:bg-[#F0F8F5] min-h-[40px] transition-colors"
+                  className="flex items-center gap-2 rounded-full border border-[#E3ECE9] bg-white px-2.5 py-1.5 text-xs font-medium text-[#192F36] hover:bg-[#F0F8F5] min-h-[40px]"
                 >
                   <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#147D78] text-white text-[11px] font-semibold">
-                    {user.name.slice(0, 1)}
+                    {user.name.slice(0, 1).toUpperCase()}
                   </span>
                   <span className="hidden sm:inline">{ROLE_META[role]?.label}</span>
                 </button>
@@ -438,46 +435,30 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   <div className="absolute right-0 mt-2 w-60 rounded-2xl border border-[#E3ECE9] bg-white p-2 shadow-lg z-40">
                     <div className="px-3 py-2 border-b border-[#E3ECE9]">
                       <div className="text-xs font-semibold text-[#192F36]">{user.name}</div>
-                      <div className="text-[11px] text-[#718389]">{user.email}</div>
+                      <div className="text-[11px] text-[#718389] truncate">{user.email}</div>
+                      <div className="text-[11px] font-medium text-[#147D78] mt-0.5">
+                        {ROLE_META[role]?.label} • {user.hospital_name}
+                      </div>
                     </div>
-                    <div className="px-3 py-1.5 text-[11px] font-semibold text-[#718389]">
-                      Switch demo role
-                    </div>
-                    {(Object.keys(ROLE_META) as Role[]).map((r) => (
-                      <button
-                        key={r}
-                        type="button"
-                        onClick={() => {
-                          setRole(r);
-                          setProfileMenuOpen(false);
-                          toast(`Switched demo role to ${ROLE_META[r].label}`, "info");
-                        }}
-                        className={`w-full text-left rounded-xl px-3 py-2 text-xs flex items-center justify-between transition-colors ${
-                          role === r
-                            ? "bg-[#E7F4F0] font-semibold text-[#105F5B]"
-                            : "text-[#192F36] hover:bg-[#F4F7F6]"
-                        }`}
-                      >
-                        <span>{ROLE_META[r].label}</span>
-                        <span className="text-[11px] text-[#718389]">
-                          {ROLE_META[r].department}
-                        </span>
-                      </button>
-                    ))}
-                    <div className="mt-1 border-t border-[#E3ECE9] pt-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          clearStoredDemoRole();
-                          setProfileMenuOpen(false);
-                          router.push("/login");
-                        }}
-                        className="w-full flex items-center gap-2 rounded-xl px-3 py-2 text-xs text-red-700 hover:bg-red-50"
-                      >
-                        <LogOut className="h-3.5 w-3.5" />
-                        <span>Sign out / Role screen</span>
-                      </button>
-                    </div>
+                    <Link
+                      href="/app/settings"
+                      onClick={() => setProfileMenuOpen(false)}
+                      className="mt-1 flex items-center gap-2 rounded-xl px-3 py-2 text-xs text-[#192F36] hover:bg-[#F4F7F6]"
+                    >
+                      <Settings className="h-3.5 w-3.5 text-[#718389]" />
+                      <span>Workspace & Profile Settings</span>
+                    </Link>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProfileMenuOpen(false);
+                        signOut();
+                      }}
+                      className="w-full flex items-center gap-2 rounded-xl px-3 py-2 text-xs text-red-700 hover:bg-red-50"
+                    >
+                      <LogOut className="h-3.5 w-3.5" />
+                      <span>Sign out</span>
+                    </button>
                   </div>
                 )}
               </div>
@@ -485,27 +466,23 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </header>
 
-        {/* Persistent Demo Data Safety Banner */}
-        <div className="border-b border-amber-200 bg-amber-50/90 px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
-          <div className="flex items-center gap-2 font-medium">
-            <ShieldAlert className="h-4 w-4 text-amber-700 shrink-0" />
+        {/* Administrative scope notice */}
+        <div className="border-b border-[#E3ECE9] bg-[#F0F8F5]/70 px-4 sm:px-6 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#105F5B]">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
             <span>
-              <strong>DEMO DATA — NOT FOR CLINICAL USE.</strong> Synthetic inpatient records only.
-              AI assists with administrative metadata extraction and never authorizes discharge.
+              Administrative discharge-readiness workflow. AI assists with metadata extraction only
+              and never authorizes clinical discharge.
             </span>
           </div>
-          <span className="rounded-full border border-amber-300 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
-            DEMO MODE • {ROLE_META[role]?.label.toUpperCase()}
-          </span>
+          <span className="font-semibold">{user.hospital_name}</span>
         </div>
 
-        {/* Page body */}
         <main key={pathname} className="flex-1 p-4 sm:p-6 max-w-[1400px] w-full mx-auto animate-page-enter">
           {children}
         </main>
       </div>
 
-      {/* Mobile bottom navigation */}
       <nav
         aria-label="Mobile navigation"
         className="fixed bottom-0 inset-x-0 z-30 flex lg:hidden border-t border-[#E3ECE9] bg-white px-2 py-1 justify-around"
@@ -533,13 +510,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         })}
       </nav>
 
-      {/* AI Copilot slide-over drawer */}
       {copilotOpen && (
         <div className="fixed inset-0 z-50 flex justify-end">
-          <div
-            className="fixed inset-0 bg-black/25 backdrop-blur-[1px]"
-            onClick={() => setCopilotOpen(false)}
-          />
+          <div className="fixed inset-0 bg-black/25" onClick={() => setCopilotOpen(false)} />
           <aside
             aria-label="AI Copilot"
             className="relative z-10 w-full max-w-md bg-white h-full border-l border-[#E3ECE9] flex flex-col shadow-xl animate-drawer-in"
@@ -568,19 +541,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <label htmlFor="copilot-case-select" className="text-xs font-medium text-[#718389]">
                 Case context:
               </label>
-              <select
-                id="copilot-case-select"
-                value={copilotCaseCode || "WR-26018"}
-                onChange={(e) => setCopilotCaseCode(e.target.value)}
-                className="rounded-lg border border-[#E3ECE9] bg-white px-2.5 py-1.5 text-xs font-medium text-[#192F36]"
-              >
-                <option value="WR-26018">WR-26018 (Aarav Mehta)</option>
-                <option value="WR-26017">WR-26017 (Diya Kulkarni)</option>
-                <option value="WR-26016">WR-26016 (Ishaan Rao)</option>
-                <option value="WR-26015">WR-26015 (Mira Deshmukh)</option>
-                <option value="WR-26014">WR-26014 (Kabir Joshi)</option>
-                <option value="WR-26006">WR-26006 (Nila Das)</option>
-              </select>
+              {casesList.length === 0 ? (
+                <span className="text-xs text-[#718389]">No cases yet</span>
+              ) : (
+                <select
+                  id="copilot-case-select"
+                  value={copilotCaseCode || ""}
+                  onChange={(e) => setCopilotCaseCode(e.target.value)}
+                  className="rounded-lg border border-[#E3ECE9] bg-white px-2.5 py-1.5 text-xs font-medium text-[#192F36]"
+                >
+                  {casesList.map((c) => (
+                    <option key={c.id} value={c.case_code}>
+                      {c.case_code} ({c.patient_display_name})
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
 
             <div className="flex-1 overflow-y-auto p-5 space-y-3">
@@ -595,12 +571,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       : "bg-[#F4F7F6] border border-[#E3ECE9] text-[#192F36] mr-4"
                   }`}
                 >
-                  {m.role === "assistant" && m.isMock && (
-                    <div className="mb-1.5 inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
-                      <AlertTriangle className="h-3 w-3" />
-                      <span>Sample AI output / Demo mode</span>
-                    </div>
-                  )}
                   <div>{m.text}</div>
                 </div>
               ))}

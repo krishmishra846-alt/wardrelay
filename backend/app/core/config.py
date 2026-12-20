@@ -15,11 +15,8 @@ class Settings(BaseSettings):
     supabase_jwt_jwks_url: str = ""
     gemini_api_key: str = ""
     gemini_model: str = ""
-    cors_origins: str = "http://localhost:3000"
-    demo_mode: bool = True
-    mock_ai: bool = True
+    cors_origins: str = "http://localhost:3000,https://wardrelay.vercel.app"
     max_upload_mb: int = 10
-    data_dir: str = "data"
 
     @property
     def cors_origin_list(self) -> List[str]:

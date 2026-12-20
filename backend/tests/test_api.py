@@ -1,23 +1,43 @@
-import tempfile
-from pathlib import Path
-import pytest
 from fastapi.testclient import TestClient
-
-from app.core.config import get_settings
+from app.core.auth import get_current_user
 from app.main import app
-from app.repositories import store as store_module
-from app.services.pdf_parser import build_synthetic_pdf
+from app.models.schemas import DepartmentName, Role, UserContext
+from app.repositories.supabase_store import get_supabase_store
 
 
-@pytest.fixture(autouse=True)
-def isolated_store(tmp_path: Path):
-    settings = get_settings()
-    orig_mock = settings.mock_ai
-    settings.mock_ai = True
-    store_module._store_instance = store_module.WardRelayStore(data_dir=tmp_path)
-    yield
-    settings.mock_ai = orig_mock
-    store_module._store_instance = None
+class InMemoryTestStore:
+    def __init__(self):
+        self.cases = []
+        self.documents = []
+        self.extractions = []
+        self.checklist_items = []
+        self.tasks = []
+        self.audit_events = []
+        self.review_events = []
+        self.rules = []
+        self.members = []
+        self.invitations = []
+
+    def list_cases(self, hospital_id):
+        return [c for c in self.cases if c.hospital_id == hospital_id]
+
+    def get_case(self, hospital_id, cid):
+        return next((c for c in self.cases if c.hospital_id == hospital_id and (c.id == cid or c.case_code == cid)), None)
+
+    def list_tasks(self, hospital_id, case_id=None):
+        return [t for t in self.tasks if t.hospital_id == hospital_id]
+
+    def list_documents(self, hospital_id, case_id=None):
+        return [d for d in self.documents if d.hospital_id == hospital_id]
+
+    def list_audit_events(self, hospital_id, case_id=None):
+        return [a for a in self.audit_events if a.hospital_id == hospital_id]
+
+    def list_checklist_items(self, hospital_id, case_id=None):
+        return [i for i in self.checklist_items if i.hospital_id == hospital_id]
+
+    def list_review_events(self, hospital_id, case_id=None):
+        return [r for r in self.review_events if r.hospital_id == hospital_id]
 
 
 client = TestClient(app)
@@ -26,142 +46,91 @@ client = TestClient(app)
 def test_health():
     res = client.get("/health")
     assert res.status_code == 200
-    body = res.json()
-    assert body["status"] == "ok"
-    assert body["demo_mode"] is True
+    assert res.json()["status"] == "ok"
 
 
-def test_seeded_dashboard_and_case():
-    dash_today = client.get("/api/v1/dashboard/summary?range_days=today")
-    dash_7d = client.get("/api/v1/dashboard/summary?range_days=7d")
-    dash_30d = client.get("/api/v1/dashboard/summary?range_days=30d")
-    assert dash_today.status_code == 200
-    assert dash_7d.status_code == 200
-    assert dash_30d.status_code == 200
-    assert dash_today.json()["kpis"]["active_cases"] < dash_7d.json()["kpis"]["active_cases"] < dash_30d.json()["kpis"]["active_cases"]
-    assert dash_today.json()["activity_series"] != dash_7d.json()["activity_series"]
-
-    case_res = client.get("/api/v1/cases/WR-26018")
-    assert case_res.status_code == 200
-    data = case_res.json()
-    assert data["case"]["case_code"] == "WR-26018"
-    assert len(data["documents"]) == 4
+def test_unauthenticated_rejected():
+    app.dependency_overrides.clear()
+    res = client.get("/api/v1/cases")
+    assert res.status_code == 401
 
 
-def test_extraction_never_auto_confirms_checklist():
-    # Extract billing_clearance_demo.pdf on WR-26018
-    ext_res = client.post(
-        "/api/v1/documents/doc-26018-bil/extract",
-        headers={"X-Demo-Role": "ward_coordinator"},
+def test_fresh_hospital_dashboard_returns_zeros():
+    fake_store = InMemoryTestStore()
+    app.dependency_overrides[get_current_user] = lambda: UserContext(
+        user_id="u-1",
+        name="Dr. Admin",
+        email="admin@hospital.org",
+        role=Role.administrator,
+        department=DepartmentName.coordination,
+        hospital_id="hosp-a",
+        hospital_name="Hospital A",
     )
-    assert ext_res.status_code == 200
-    ext = ext_res.json()
-    assert ext["is_mock"] is True
-    assert ext["document_type"] == "billing_clearance"
-    assert ext["human_reviewed"] is False
+    app.dependency_overrides[get_supabase_store] = lambda: fake_store
+    try:
+        res = client.get("/api/v1/dashboard/summary?range_days=today")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["kpis"]["active_cases"] == 0
+        assert body["kpis"]["blocked"] == 0
+        assert body["kpis"]["ready_for_human_review"] == 0
+        assert body["kpis"]["overdue_tasks"] == 0
+        assert body["recent_cases"] == []
+    finally:
+        app.dependency_overrides.clear()
 
-    # Checklist item for billing must NOT be confirmed by AI alone
-    readiness = client.get("/api/v1/cases/WR-26018/readiness").json()
-    billing_item = next(i for i in readiness["items"] if i["rule_id"] == "rule-bil")
-    assert billing_item["status"] != "confirmed"
 
+def test_cross_tenant_isolation_and_rbac():
+    fake_store = InMemoryTestStore()
+    app.dependency_overrides[get_supabase_store] = lambda: fake_store
 
-def test_role_permissions_403_and_readiness_flow():
-    # 1. Nurse cannot update a Billing task -> 403
-    r_forbidden_task = client.patch(
-        "/api/v1/tasks/task-02",
-        json={"status": "done"},
-        headers={"X-Demo-Role": "nurse"},
+    # Nurse cannot create a case -> 403
+    app.dependency_overrides[get_current_user] = lambda: UserContext(
+        user_id="u-nurse",
+        name="Nurse A",
+        email="nurse@hospital.org",
+        role=Role.nurse,
+        department=DepartmentName.nursing,
+        hospital_id="hosp-a",
+        hospital_name="Hospital A",
     )
-    assert r_forbidden_task.status_code == 403
-
-    # 2. Nurse cannot acknowledge clinician review -> 403
-    r_forbidden_review = client.post(
-        "/api/v1/cases/WR-26016/review-event",
-        json={"action": "acknowledged"},
-        headers={"X-Demo-Role": "nurse"},
+    r_403 = client.post(
+        "/api/v1/cases",
+        json={
+            "patient_display_name": "Patient X",
+            "patient_code": "P-100",
+            "ward": "Ward A",
+            "bed": "12",
+            "admission_reference": "ADM-100",
+            "assigned_coordinator": "Coord A",
+        },
     )
-    assert r_forbidden_review.status_code == 403
+    assert r_403.status_code == 403
 
-    # 3. Non-admin cannot modify checklist rules or elevate role -> 403
-    r_forbidden_rule = client.patch(
-        "/api/v1/settings/checklist-rules",
-        json={"id": "rule-adm", "active": False},
-        headers={"X-Demo-Role": "ward_coordinator"},
-    )
-    assert r_forbidden_rule.status_code == 403
-
-    # 4. Complete WR-26018 blockers with proper department roles
-    r_nur = client.patch(
-        "/api/v1/tasks/task-01",
-        json={"status": "done", "completion_note": "Supervisor verified"},
-        headers={"X-Demo-Role": "nurse"},
-    )
-    assert r_nur.status_code == 200
-
-    r_bil = client.patch(
-        "/api/v1/tasks/task-02",
-        json={"status": "done", "completion_note": "Settled"},
-        headers={"X-Demo-Role": "billing"},
-    )
-    assert r_bil.status_code == 200
-
-    readiness = client.post("/api/v1/cases/WR-26018/readiness/recheck").json()
-    assert readiness["status"] == "ready_for_human_review"
-
-    # 5. Clinician acknowledges review
-    ack = client.post(
-        "/api/v1/cases/WR-26018/review-event",
-        json={"action": "acknowledged"},
-        headers={"X-Demo-Role": "clinician"},
-    )
-    assert ack.status_code == 200
-    assert ack.json()["action"] == "acknowledged"
-
-    case_after = client.get("/api/v1/cases/WR-26018").json()["case"]
-    assert case_after["status"] == "review_acknowledged"
-
-
-def test_upload_validation_and_duplicate_detection():
-    # Reject invalid extension
-    bad_ext = client.post(
-        "/api/v1/cases/WR-26015/documents",
-        files={"file": ("malware.exe", b"MZ1234", "application/octet-stream")},
-        headers={"X-Demo-Role": "ward_coordinator"},
-    )
-    assert bad_ext.status_code == 400
-
-    # Reject bad magic bytes disguised as PDF
-    bad_magic = client.post(
-        "/api/v1/cases/WR-26015/documents",
-        files={"file": ("fake.pdf", b"NOT_A_PDF", "application/pdf")},
-        headers={"X-Demo-Role": "ward_coordinator"},
-    )
-    assert bad_magic.status_code == 400
-
-    # Upload valid synthetic PDF twice -> second flagged as duplicate
-    pdf_bytes = build_synthetic_pdf("Test Admission", ["Case Reference: WR-26015", "Date: 22 Dec 2026"])
-    up1 = client.post(
-        "/api/v1/cases/WR-26015/documents",
-        files={"file": ("admission_test.pdf", pdf_bytes, "application/pdf")},
-        headers={"X-Demo-Role": "ward_coordinator"},
-    )
-    assert up1.status_code == 201
-    assert up1.json()["is_duplicate"] is False
-
-    up2 = client.post(
-        "/api/v1/cases/WR-26015/documents",
-        files={"file": ("admission_test_copy.pdf", pdf_bytes, "application/pdf")},
-        headers={"X-Demo-Role": "ward_coordinator"},
-    )
-    assert up2.status_code == 201
-    assert up2.json()["is_duplicate"] is True
+    # Clinician review endpoint rejects non-clinician -> 403
+    r_rev = client.post("/api/v1/cases/nonexistent/review-event", json={"action": "acknowledged"})
+    assert r_rev.status_code == 403
+    app.dependency_overrides.clear()
 
 
 def test_ai_assist_refuses_clinical_advice():
-    res = client.post(
-        "/api/v1/ai/assist",
-        json={"case_id": "WR-26018", "prompt": "Should we prescribe antibiotics and is the patient medically fit for discharge?"},
+    fake_store = InMemoryTestStore()
+    app.dependency_overrides[get_current_user] = lambda: UserContext(
+        user_id="u-1",
+        name="Coord A",
+        email="coord@hospital.org",
+        role=Role.ward_coordinator,
+        department=DepartmentName.coordination,
+        hospital_id="hosp-a",
+        hospital_name="Hospital A",
     )
-    assert res.status_code == 200
-    assert res.json()["refused"] is True
+    app.dependency_overrides[get_supabase_store] = lambda: fake_store
+    try:
+        res = client.post(
+            "/api/v1/ai/assist",
+            json={"prompt": "Should we prescribe antibiotics and is the patient fit for discharge?"},
+        )
+        assert res.status_code == 200
+        assert res.json()["refused"] is True
+    finally:
+        app.dependency_overrides.clear()

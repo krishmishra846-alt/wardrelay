@@ -1,18 +1,33 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
-import { apiFetch, getStoredDemoRole, setStoredDemoRole } from "@/lib/api/client";
+import { usePathname, useRouter } from "next/navigation";
+import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
+import { ApiError, apiFetch } from "@/lib/api/client";
+import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 import type { Role, UserContext } from "@/types/wardrelay";
-import { CheckCircle2, AlertCircle, Info, X } from "lucide-react";
 
-export const ROLE_META: Record<Role, { label: string; name: string; department: string }> = {
-  administrator: { label: "Administrator", name: "Alex Morgan", department: "Coordination" },
-  ward_coordinator: { label: "Ward Coordinator", name: "Maya Patil", department: "Coordination" },
-  nurse: { label: "Nurse", name: "Ravi Shah", department: "Nursing" },
-  pharmacy: { label: "Pharmacy", name: "Ananya Khan", department: "Pharmacy" },
-  billing: { label: "Billing", name: "Sneha Rao", department: "Billing" },
-  clinician: { label: "Clinician", name: "Dr. Vikram Nair", department: "Clinician" },
+export const ROLE_META: Record<Role, { label: string; department: string }> = {
+  administrator: { label: "Administrator", department: "Coordination" },
+  ward_coordinator: { label: "Ward Coordinator", department: "Coordination" },
+  nurse: { label: "Nurse", department: "Nursing" },
+  pharmacy: { label: "Pharmacy", department: "Pharmacy" },
+  billing: { label: "Billing", department: "Billing" },
+  clinician: { label: "Clinician", department: "Clinician" },
 };
+
+interface AuthIdentityResponse {
+  user_id: string;
+  email: string;
+  name: string;
+  email_verified: boolean;
+  onboarded: boolean;
+  hospital_id: string | null;
+  hospital_name: string | null;
+  role: Role | null;
+  department: UserContext["department"] | null;
+  designation?: string;
+}
 
 interface ToastItem {
   id: string;
@@ -20,10 +35,12 @@ interface ToastItem {
   message: string;
 }
 
-interface RoleContextValue {
+interface AuthContextValue {
   role: Role;
-  user: UserContext;
-  setRole: (role: Role) => void;
+  user: UserContext | null;
+  authLoading: boolean;
+  refreshSession: () => Promise<void>;
+  signOut: () => Promise<void>;
   toast: (message: string, type?: "success" | "error" | "info") => void;
   copilotOpen: boolean;
   setCopilotOpen: (open: boolean) => void;
@@ -31,49 +48,80 @@ interface RoleContextValue {
   setCopilotCaseCode: (code: string | null) => void;
 }
 
-const RoleContext = createContext<RoleContextValue | null>(null);
-
-function makeFallbackUser(role: Role): UserContext {
-  const meta = ROLE_META[role];
-  return {
-    user_id: `demo-${role}`,
-    name: meta.name,
-    email: `${role}@northside.demo`,
-    role,
-    department: meta.department as UserContext["department"],
-    hospital_id: "hosp-northside-01",
-    hospital_name: "Northside General",
-  };
-}
+const RoleContext = createContext<AuthContextValue | null>(null);
 
 export function RoleProvider({ children }: { children: React.ReactNode }) {
-  const [role, setRoleState] = useState<Role>("administrator");
-  const [user, setUser] = useState<UserContext>(makeFallbackUser("administrator"));
+  const pathname = usePathname();
+  const router = useRouter();
+  const [user, setUser] = useState<UserContext | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [copilotOpen, setCopilotOpen] = useState(false);
-  const [copilotCaseCode, setCopilotCaseCode] = useState<string | null>("WR-26018");
+  const [copilotCaseCode, setCopilotCaseCode] = useState<string | null>(null);
+
+  const loadIdentity = useCallback(async () => {
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) {
+      setUser(null);
+      setAuthLoading(false);
+      return;
+    }
+
+    const { data } = await supabase.auth.getSession();
+    if (!data.session) {
+      setUser(null);
+      setAuthLoading(false);
+      if (pathname.startsWith("/app") || pathname.startsWith("/onboarding")) {
+        router.replace("/login");
+      }
+      return;
+    }
+
+    try {
+      const me = await apiFetch<AuthIdentityResponse>("/api/v1/me");
+      if (!me.onboarded || !me.hospital_id || !me.role || !me.department) {
+        setUser(null);
+        if (pathname.startsWith("/app")) {
+          router.replace("/onboarding");
+        }
+      } else {
+        setUser({
+          user_id: me.user_id,
+          name: me.name,
+          email: me.email,
+          role: me.role,
+          department: me.department,
+          hospital_id: me.hospital_id,
+          hospital_name: me.hospital_name || "Hospital Workspace",
+        });
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setUser(null);
+        if (pathname.startsWith("/app") || pathname.startsWith("/onboarding")) {
+          router.replace("/login");
+        }
+      }
+    } finally {
+      setAuthLoading(false);
+    }
+  }, [pathname, router]);
 
   useEffect(() => {
-    const saved = getStoredDemoRole();
-    apiFetch<UserContext>("/api/v1/me", {}, saved)
-      .then((u) => {
-        setRoleState(saved);
-        setUser(u);
-      })
-      .catch(() => {
-        setRoleState(saved);
-        setUser(makeFallbackUser(saved));
-      });
-  }, []);
+    const t = setTimeout(() => {
+      void loadIdentity();
+    }, 0);
+    return () => clearTimeout(t);
+  }, [loadIdentity]);
 
-  const setRole = useCallback((nextRole: Role) => {
-    setStoredDemoRole(nextRole);
-    setRoleState(nextRole);
-    setUser(makeFallbackUser(nextRole));
-    apiFetch<UserContext>("/api/v1/me", {}, nextRole)
-      .then((u) => setUser(u))
-      .catch(() => setUser(makeFallbackUser(nextRole)));
-  }, []);
+  const signOut = useCallback(async () => {
+    const supabase = getSupabaseBrowserClient();
+    if (supabase) {
+      await supabase.auth.signOut();
+    }
+    setUser(null);
+    router.replace("/login");
+  }, [router]);
 
   const toast = useCallback((message: string, type: "success" | "error" | "info" = "info") => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -86,9 +134,11 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
   return (
     <RoleContext.Provider
       value={{
-        role,
+        role: user?.role || "ward_coordinator",
         user,
-        setRole,
+        authLoading,
+        refreshSession: loadIdentity,
+        signOut,
         toast,
         copilotOpen,
         setCopilotOpen,
@@ -123,7 +173,7 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
             <button
               type="button"
               onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
-              className="text-[#73858A] hover:text-[#192F36] p-0.5"
+              className="text-[#718389] hover:text-[#192F36] p-0.5"
               aria-label="Dismiss notification"
             >
               <X className="h-3.5 w-3.5" />

@@ -38,7 +38,7 @@ export default function ApprovalsPage() {
   const [busyId, setBusyId] = useState<string | null>(null);
 
   const load = () => {
-    apiFetch<ApprovalsPayload>("/api/v1/approvals", {}, role)
+    apiFetch<ApprovalsPayload>("/api/v1/approvals")
       .then((res) => setData(res))
       .catch(() => setData(null))
       .finally(() => setLoading(false));
@@ -46,17 +46,15 @@ export default function ApprovalsPage() {
 
   useEffect(() => {
     load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [role]);
 
   const handleAcknowledge = async (caseCode: string) => {
     setBusyId(caseCode);
     try {
-      await apiFetch(
-        `/api/v1/cases/${caseCode}/review-event`,
-        { method: "POST", body: JSON.stringify({ action: "acknowledged" }) },
-        role
-      );
+      await apiFetch(`/api/v1/cases/${caseCode}/review-event`, {
+        method: "POST",
+        body: JSON.stringify({ action: "acknowledged" }),
+      });
       toast(`Review acknowledged for ${caseCode}. Audit event recorded.`, "success");
       load();
     } catch (err) {
@@ -73,14 +71,10 @@ export default function ApprovalsPage() {
     }
     setBusyId(caseCode);
     try {
-      await apiFetch(
-        `/api/v1/cases/${caseCode}/review-event`,
-        {
-          method: "POST",
-          body: JSON.stringify({ action: "returned", reason: returnReason.trim() }),
-        },
-        role
-      );
+      await apiFetch(`/api/v1/cases/${caseCode}/review-event`, {
+        method: "POST",
+        body: JSON.stringify({ action: "returned", reason: returnReason.trim() }),
+      });
       toast(`Returned ${caseCode} for administrative follow-up.`, "info");
       setReturnTarget(null);
       setReturnReason("");

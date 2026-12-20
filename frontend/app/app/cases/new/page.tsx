@@ -3,7 +3,6 @@
 import React, { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ShieldAlert } from "lucide-react";
 import { useRole } from "@/components/providers/role-provider";
 import { Breadcrumbs, Card, PageHeader } from "@/components/ui/primitives";
 import { apiFetch } from "@/lib/api/client";
@@ -11,14 +10,14 @@ import type { DischargeCase } from "@/types/wardrelay";
 
 export default function NewCasePage() {
   const router = useRouter();
-  const { role, toast } = useRole();
+  const { user, toast } = useRole();
 
   const [patientDisplayName, setPatientDisplayName] = useState("");
-  const [patientCode, setPatientCode] = useState("DEMO-P-007");
-  const [ward, setWard] = useState("Ward B");
+  const [patientCode, setPatientCode] = useState("");
+  const [ward, setWard] = useState("");
   const [bed, setBed] = useState("");
   const [admissionReference, setAdmissionReference] = useState("");
-  const [assignedCoordinator, setAssignedCoordinator] = useState("Maya Patil");
+  const [assignedCoordinator, setAssignedCoordinator] = useState(user?.name || "");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -33,28 +32,24 @@ export default function NewCasePage() {
       !admissionReference.trim() ||
       !assignedCoordinator.trim()
     ) {
-      setError("All synthetic case fields are required.");
+      setError("All required case fields must be completed.");
       return;
     }
 
     setSubmitting(true);
     try {
-      const created = await apiFetch<DischargeCase>(
-        "/api/v1/cases",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            patient_display_name: patientDisplayName,
-            patient_code: patientCode,
-            ward,
-            bed,
-            admission_reference: admissionReference,
-            assigned_coordinator: assignedCoordinator,
-          }),
-        },
-        role
-      );
-      toast(`Created synthetic case ${created.case_code}`, "success");
+      const created = await apiFetch<DischargeCase>("/api/v1/cases", {
+        method: "POST",
+        body: JSON.stringify({
+          patient_display_name: patientDisplayName,
+          patient_code: patientCode,
+          ward,
+          bed,
+          admission_reference: admissionReference,
+          assigned_coordinator: assignedCoordinator,
+        }),
+      });
+      toast(`Created case ${created.case_code}`, "success");
       router.push(`/app/cases/${created.case_code}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to create case";
@@ -76,15 +71,10 @@ export default function NewCasePage() {
       />
       <PageHeader
         title="Create a discharge case"
-        subtitle="Use synthetic demo information only. Attaches the active hospital checklist template."
+        subtitle="Attaches your hospital's active administrative checklist template automatically."
       />
 
       <Card className="p-6">
-        <div className="mb-5 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 flex items-center gap-2">
-          <ShieldAlert className="h-4 w-4 text-amber-700 shrink-0" />
-          <span>Never enter real patient names, MRNs, or hospital identifiers.</span>
-        </div>
-
         <form onSubmit={handleSubmit} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
@@ -96,21 +86,21 @@ export default function NewCasePage() {
                 type="text"
                 value={patientDisplayName}
                 onChange={(e) => setPatientDisplayName(e.target.value)}
-                placeholder="e.g. Rohan Kulkarni"
+                placeholder="Patient name"
                 className="w-full rounded-xl border border-[#E3ECE9] px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#147D78]"
               />
             </div>
 
             <div>
               <label htmlFor="patient_code" className="block text-xs font-medium text-[#192F36] mb-1">
-                Synthetic patient code *
+                Patient code / MRN *
               </label>
               <input
                 id="patient_code"
                 type="text"
                 value={patientCode}
                 onChange={(e) => setPatientCode(e.target.value)}
-                placeholder="DEMO-P-007"
+                placeholder="e.g. PAT-1042"
                 className="w-full rounded-xl border border-[#E3ECE9] px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#147D78]"
               />
             </div>
@@ -124,6 +114,7 @@ export default function NewCasePage() {
                 type="text"
                 value={ward}
                 onChange={(e) => setWard(e.target.value)}
+                placeholder="e.g. Ward B"
                 className="w-full rounded-xl border border-[#E3ECE9] px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#147D78]"
               />
             </div>
@@ -137,7 +128,7 @@ export default function NewCasePage() {
                 type="text"
                 value={bed}
                 onChange={(e) => setBed(e.target.value)}
-                placeholder="e.g. 211"
+                placeholder="e.g. 204"
                 className="w-full rounded-xl border border-[#E3ECE9] px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#147D78]"
               />
             </div>
@@ -151,7 +142,7 @@ export default function NewCasePage() {
                 type="text"
                 value={admissionReference}
                 onChange={(e) => setAdmissionReference(e.target.value)}
-                placeholder="e.g. ADM-DEMO-025"
+                placeholder="e.g. ADM-2026-001"
                 className="w-full rounded-xl border border-[#E3ECE9] px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#147D78]"
               />
             </div>
@@ -170,9 +161,9 @@ export default function NewCasePage() {
             </div>
           </div>
 
-          <div className="rounded-xl border border-[#CFE5DF] bg-[#F0F8F5] px-4 py-3 text-xs text-[#0F625F]">
-            <strong>Initial checklist template:</strong> Standard inpatient administrative readiness
-            — 6 active requirements attached automatically.
+          <div className="rounded-xl border border-[#CFE5DF] bg-[#F0F8F5] px-4 py-3 text-xs text-[#105F5B]">
+            <strong>Checklist template:</strong> Active hospital readiness rules will be attached
+            automatically.
           </div>
 
           {error && (
@@ -182,7 +173,7 @@ export default function NewCasePage() {
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-            <span className="text-xs text-[#73858A]">
+            <span className="text-xs text-[#718389]">
               Creation records an audit event and opens the new case detail page.
             </span>
             <div className="flex items-center gap-2">
@@ -195,7 +186,7 @@ export default function NewCasePage() {
               <button
                 type="submit"
                 disabled={submitting}
-                className="min-h-[44px] rounded-xl bg-[#147D78] hover:bg-[#0F625F] px-5 text-sm font-semibold text-white disabled:opacity-60"
+                className="min-h-[44px] rounded-xl bg-[#147D78] hover:bg-[#105F5B] px-5 text-sm font-semibold text-white disabled:opacity-60"
               >
                 {submitting ? "Creating..." : "Create case"}
               </button>

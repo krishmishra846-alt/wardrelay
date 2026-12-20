@@ -21,7 +21,7 @@ export default function AuditLogPage() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    apiFetch<AuditEvent[]>("/api/v1/audit-events", {}, role)
+    apiFetch<AuditEvent[]>("/api/v1/audit-events")
       .then((res) => setEvents(res))
       .catch(() => setEvents([]))
       .finally(() => setLoading(false));
