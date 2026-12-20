@@ -10,6 +10,7 @@
   --mint-soft: #f0f8f5;
   --mint-tint: #e7f4f0;
   --muted: #718389;
+  --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 @theme inline {
@@ -30,11 +31,22 @@ body {
 @keyframes pageEnter {
   from {
     opacity: 0;
-    transform: translateY(4px);
+    transform: translateY(6px);
   }
   to {
     opacity: 1;
     transform: translateY(0);
+  }
+}
+
+@keyframes staggerIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
   }
 }
 
@@ -49,12 +61,51 @@ body {
   }
 }
 
+@keyframes errorShake {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  20%,
+  60% {
+    transform: translateX(-4px);
+  }
+  40%,
+  80% {
+    transform: translateX(4px);
+  }
+}
+
+@keyframes confirmPop {
+  0% {
+    transform: scale(0.94);
+  }
+  60% {
+    transform: scale(1.03);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
 .animate-page-enter {
-  animation: pageEnter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: pageEnter 180ms var(--ease-out-expo) both;
+}
+
+.animate-stagger-in {
+  animation: staggerIn 220ms var(--ease-out-expo) both;
 }
 
 .animate-drawer-in {
-  animation: drawerSlideIn 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: drawerSlideIn 200ms var(--ease-out-expo) both;
+}
+
+.animate-shake {
+  animation: errorShake 280ms ease-in-out both;
+}
+
+.animate-confirm-pop {
+  animation: confirmPop 220ms var(--ease-out-expo) both;
 }
 
 @media (prefers-reduced-motion: reduce) {

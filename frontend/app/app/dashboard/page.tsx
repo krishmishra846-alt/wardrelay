@@ -155,7 +155,7 @@ export default function DashboardPage() {
         </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-          <Link href="/app/cases" className="block group">
+          <Link href="/app/cases" className="block group animate-stagger-in" style={{ animationDelay: "0ms" }}>
             <Card className="p-4 hover:border-[#147D78]/40 hover:shadow-sm hover:-translate-y-0.5 transition-all duration-150">
               <div className="flex items-center justify-between text-xs font-medium text-[#718389]">
                 <span className="inline-flex items-center gap-1.5">
@@ -173,7 +173,7 @@ export default function DashboardPage() {
             </Card>
           </Link>
 
-          <Link href="/app/cases?status=blocked" className="block group">
+          <Link href="/app/cases?status=blocked" className="block group animate-stagger-in" style={{ animationDelay: "45ms" }}>
             <Card className="p-4 hover:border-[#147D78]/40 hover:shadow-sm hover:-translate-y-0.5 transition-all duration-150">
               <div className="flex items-center justify-between text-xs font-medium text-[#718389]">
                 <span className="inline-flex items-center gap-1.5">
@@ -189,7 +189,7 @@ export default function DashboardPage() {
             </Card>
           </Link>
 
-          <Link href="/app/cases?status=ready_for_human_review" className="block group">
+          <Link href="/app/cases?status=ready_for_human_review" className="block group animate-stagger-in" style={{ animationDelay: "90ms" }}>
             <Card className="p-4 hover:border-[#147D78]/40 hover:shadow-sm hover:-translate-y-0.5 transition-all duration-150">
               <div className="flex items-center justify-between text-xs font-medium text-[#718389]">
                 <span className="inline-flex items-center gap-1.5">
@@ -207,7 +207,7 @@ export default function DashboardPage() {
             </Card>
           </Link>
 
-          <Link href="/app/tasks" className="block group">
+          <Link href="/app/tasks" className="block group animate-stagger-in" style={{ animationDelay: "135ms" }}>
             <Card className="p-4 hover:border-[#147D78]/40 hover:shadow-sm hover:-translate-y-0.5 transition-all duration-150">
               <div className="flex items-center justify-between text-xs font-medium text-[#718389]">
                 <span className="inline-flex items-center gap-1.5">

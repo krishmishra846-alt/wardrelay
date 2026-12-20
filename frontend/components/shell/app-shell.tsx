@@ -366,7 +366,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 </button>
 
                 {notifOpen && (
-                  <div className="absolute right-0 mt-2 w-80 rounded-2xl border border-[#E3ECE9] bg-white p-3 shadow-lg z-40">
+                  <div className="animate-stagger-in absolute right-0 mt-2 w-80 rounded-2xl border border-[#E3ECE9] bg-white/95 backdrop-blur-md p-3 shadow-lg z-40">
                     <div className="flex items-center justify-between pb-2 border-b border-[#E3ECE9]">
                       <span className="text-xs font-semibold text-[#192F36]">
                         Attention Queue ({totalNotifs})
