@@ -649,7 +649,9 @@ class SupabaseStore:
     def upsert_extraction(self, payload: dict) -> DocumentExtraction:
         existing = self.get_extraction_by_doc(payload["hospital_id"], payload["document_id"])
         if existing:
-            self.sb.table("document_extractions").update(payload).eq("id", existing.id).execute()
+            self.sb.table("document_extractions").update(payload).eq("id", existing.id).eq(
+                "hospital_id", payload["hospital_id"]
+            ).execute()
             return self.get_extraction(payload["hospital_id"], existing.id)  # type: ignore
         res = self.sb.table("document_extractions").insert(payload).execute()
         return _to_extraction(res.data[0])

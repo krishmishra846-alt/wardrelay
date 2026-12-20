@@ -590,3 +590,140 @@ def test_demo_session_cannot_onboard_real_hospital():
         assert r_onboard.status_code == 403
     finally:
         app.dependency_overrides.clear()
+
+
+def test_health_live_and_ready_endpoints(monkeypatch):
+    r_live = client.get("/health/live")
+    assert r_live.status_code == 200
+    assert r_live.json()["status"] == "live"
+    assert r_live.headers.get("cache-control") == "no-store"
+    assert r_live.headers.get("x-request-id")
+
+    class _OkRes:
+        data = [{"id": "h1"}]
+
+    class _OkQuery:
+        def select(self, *_a): return self
+        def limit(self, *_a): return self
+        def execute(self): return _OkRes()
+
+    class _OkSB:
+        def table(self, _name): return _OkQuery()
+
+    class _FakeSettings:
+        supabase_configured = True
+        gemini_configured = False
+        cors_origin_list = ["http://localhost:3000"]
+
+    monkeypatch.setattr("app.main.settings", _FakeSettings())
+    monkeypatch.setattr("app.core.auth.get_supabase_admin", lambda: _OkSB())
+    r_ready_ok = client.get("/health/ready")
+    assert r_ready_ok.status_code == 200
+    assert r_ready_ok.json()["status"] == "ready"
+    assert r_ready_ok.json()["dependencies"]["supabase"] == "ok"
+    assert r_ready_ok.json()["dependencies"]["gemini"] == "unconfigured"
+
+    class _FailSB:
+        def table(self, _name): raise RuntimeError("DB unreachable")
+
+    monkeypatch.setattr("app.core.auth.get_supabase_admin", lambda: _FailSB())
+    r_ready_503 = client.get("/health/ready")
+    assert r_ready_503.status_code == 503
+    assert r_ready_503.json()["status"] == "not_ready"
+    assert r_ready_503.headers.get("cache-control") == "no-store"
+
+
+def test_demo_session_idempotency_replays_without_duplicate_workspace(monkeypatch):
+    created_hospitals = []
+    created_sessions = {}
+
+    class _MockRes:
+        def __init__(self, data=None):
+            self.data = data or []
+
+    class _MockTable:
+        def __init__(self, name):
+            self.name = name
+            self._filters = {}
+            self._op = None
+            self._payload = None
+
+        def select(self, *_a):
+            self._op = "select"
+            return self
+
+        def insert(self, payload):
+            self._op = "insert"
+            self._payload = payload
+            return self
+
+        def update(self, payload):
+            self._op = "update"
+            self._payload = payload
+            return self
+
+        def delete(self):
+            self._op = "delete"
+            return self
+
+        def eq(self, col, val):
+            self._filters[col] = val
+            return self
+
+        def gt(self, *_a): return self
+        def or_(self, *_a): return self
+        def limit(self, *_a): return self
+
+        def execute(self):
+            if self.name == "hospitals" and self._op == "insert":
+                created_hospitals.append(self._payload["id"])
+                return _MockRes([self._payload])
+            if self.name == "demo_sessions":
+                if self._op == "insert":
+                    created_sessions[self._payload["id"]] = dict(self._payload)
+                    return _MockRes([self._payload])
+                if self._op == "select":
+                    if "id" in self._filters:
+                        row = created_sessions.get(self._filters["id"])
+                        return _MockRes([row] if row else [])
+                    if "idempotency_key" in self._filters:
+                        k = self._filters["idempotency_key"]
+                        match = [r for r in created_sessions.values() if r.get("idempotency_key") == k]
+                        return _MockRes(match[:1])
+                if self._op == "update" and "id" in self._filters:
+                    row = created_sessions.get(self._filters["id"])
+                    if row:
+                        row.update(self._payload)
+                    return _MockRes([row] if row else [])
+            return _MockRes([])
+
+    class _MockSB:
+        def table(self, name):
+            return _MockTable(name)
+
+    monkeypatch.setattr("app.api.routes.get_supabase_admin", lambda: _MockSB())
+    monkeypatch.setattr("app.api.routes.seed_demo_workspace", lambda *_a: None)
+    monkeypatch.setattr("app.api.routes.cleanup_expired_demo_sessions", lambda *_a: None)
+
+    idem_key = "demo-idempotency-test-key-001"
+    r1 = client.post("/api/v1/judge-demo/sessions", headers={"X-Idempotency-Key": idem_key})
+    assert r1.status_code == 200
+    b1 = r1.json()
+    assert b1["idempotent_replay"] is False
+
+    # Retry with same idempotency key must return the SAME session & hospital without inserting another
+    r2 = client.post("/api/v1/judge-demo/sessions", headers={"X-Idempotency-Key": idem_key})
+    assert r2.status_code == 200
+    b2 = r2.json()
+    assert b2["idempotent_replay"] is True
+    assert b2["session_id"] == b1["session_id"]
+    assert b2["hospital_id"] == b1["hospital_id"]
+    assert len(created_hospitals) == 1
+
+    # Different idempotency key creates a separate independent workspace
+    r3 = client.post("/api/v1/judge-demo/sessions", headers={"X-Idempotency-Key": "demo-idempotency-test-key-002"})
+    assert r3.status_code == 200
+    b3 = r3.json()
+    assert b3["session_id"] != b1["session_id"]
+    assert b3["hospital_id"] != b1["hospital_id"]
+    assert len(created_hospitals) == 2

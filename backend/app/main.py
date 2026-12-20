@@ -82,7 +82,61 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 
 @app.api_route("/", methods=["GET", "HEAD"])
 def root():
-    return {"status": "ok", "service": "wardrelay-api", "health": "/health"}
+    return {"status": "ok", "service": "wardrelay-api", "health": "/health/ready"}
+
+
+@app.get("/health/live")
+def health_live(request: Request):
+    request_id = getattr(request.state, "request_id", uuid.uuid4().hex[:12])
+    return JSONResponse(
+        status_code=200,
+        content={"status": "live", "service": "wardrelay-api", "request_id": request_id},
+        headers={"Cache-Control": "no-store", "X-Request-ID": request_id},
+    )
+
+
+@app.get("/health/ready")
+def health_ready(request: Request):
+    request_id = getattr(request.state, "request_id", uuid.uuid4().hex[:12])
+    if not settings.supabase_configured:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "not_ready",
+                "dependencies": {"supabase": "unconfigured"},
+                "request_id": request_id,
+            },
+            headers={"Cache-Control": "no-store", "X-Request-ID": request_id},
+        )
+    try:
+        from app.core.auth import get_supabase_admin
+
+        sb = get_supabase_admin()
+        sb.table("hospitals").select("id").limit(1).execute()
+    except Exception:
+        logger.warning("Readiness check failed request_id=%s dependency=supabase", request_id)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "not_ready",
+                "dependencies": {"supabase": "unavailable"},
+                "request_id": request_id,
+            },
+            headers={"Cache-Control": "no-store", "X-Request-ID": request_id},
+        )
+
+    return JSONResponse(
+        status_code=200,
+        content={
+            "status": "ready",
+            "dependencies": {
+                "supabase": "ok",
+                "gemini": "configured" if settings.gemini_configured else "unconfigured",
+            },
+            "request_id": request_id,
+        },
+        headers={"Cache-Control": "no-store", "X-Request-ID": request_id},
+    )
 
 
 @app.get("/health")

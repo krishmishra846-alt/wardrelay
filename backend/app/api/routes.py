@@ -1,10 +1,13 @@
+import logging
+import re
 import secrets
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response as FastAPIResponse, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, Response as FastAPIResponse, UploadFile, status
 from fastapi.responses import Response
 
 from app.core.auth import (
@@ -69,10 +72,25 @@ from app.services.demo_seeder import (
 from app.services.pdf_parser import compute_sha256, extract_pdf_pages, validate_magic_bytes
 
 router = APIRouter()
+logger = logging.getLogger("wardrelay.api")
 _demo_rate_limit: dict[str, list[float]] = {}
+_idempotency_lock = threading.Lock()
+_idempotency_cache: dict[str, tuple[float, dict]] = {}
+_workspace_locks_guard = threading.Lock()
+_workspace_locks: dict[str, threading.Lock] = {}
+_IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 
 ALLOWED_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png"}
 ALLOWED_CONTENT_TYPES = {"application/pdf", "image/jpeg", "image/png"}
+
+
+def _get_workspace_lock(hospital_id: str) -> threading.Lock:
+    with _workspace_locks_guard:
+        lock = _workspace_locks.get(hospital_id)
+        if lock is None:
+            lock = threading.Lock()
+            _workspace_locks[hospital_id] = lock
+        return lock
 
 
 def _recompute_case(store: SupabaseStore, hospital_id: str, case_id: str) -> tuple[DischargeCase, List[CaseChecklistItem]]:
@@ -117,63 +135,7 @@ def _recompute_case(store: SupabaseStore, hospital_id: str, case_id: str) -> tup
 
 
 # ---------- Judge Demo Session Lifecycle ----------
-@router.post("/judge-demo/sessions")
-def create_judge_demo_session(request: Request, response: FastAPIResponse):
-    client_ip = request.client.host if request.client else "unknown"
-    now_ts = time.time()
-    recent = [t for t in _demo_rate_limit.get(client_ip, []) if now_ts - t < 60.0]
-    if len(recent) >= 10:
-        raise HTTPException(
-            status_code=429,
-            detail="Too many demo sessions created recently. Please wait a minute and retry.",
-        )
-    recent.append(now_ts)
-    _demo_rate_limit[client_ip] = recent
-
-    sb = get_supabase_admin()
-    cleanup_expired_demo_sessions(sb)
-
-    hosp_id = str(uuid.uuid4())
-    session_id = str(uuid.uuid4())
-    raw_token = secrets.token_urlsafe(32)
-    token_hash = hash_demo_token(raw_token)
-    expires_at = (datetime.now(timezone.utc) + timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    try:
-        sb.table("hospitals").insert(
-            {
-                "id": hosp_id,
-                "name": "Northside General (Demo)",
-                "slug": f"demo-{uuid.uuid4().hex[:8]}",
-                "organization_type": "General Hospital (Synthetic Demo)",
-                "location": "Demo Workspace",
-                "contact_email": "demo@wardrelay.local",
-                "timezone": "Asia/Kolkata",
-                "is_demo": True,
-            }
-        ).execute()
-
-        sb.table("demo_sessions").insert(
-            {
-                "id": session_id,
-                "hospital_id": hosp_id,
-                "session_token_hash": token_hash,
-                "demo_role": Role.administrator.value,
-                "demo_department": DepartmentName.coordination.value,
-                "revoked": False,
-                "expires_at": expires_at,
-            }
-        ).execute()
-
-        seed_demo_workspace(sb, hosp_id, session_id)
-    except Exception as exc:
-        try:
-            clear_demo_business_data(sb, hosp_id, session_id)
-            sb.table("hospitals").delete().eq("id", hosp_id).eq("is_demo", True).execute()
-        except Exception:
-            pass
-        raise HTTPException(status_code=500, detail=f"Failed to initialize demo workspace: {exc}")
-
+def _set_demo_cookie(response: FastAPIResponse, request: Request, raw_token: str) -> None:
     is_https = request.url.scheme == "https" or "onrender.com" in str(request.base_url)
     response.set_cookie(
         key=DEMO_COOKIE_NAME,
@@ -185,6 +147,196 @@ def create_judge_demo_session(request: Request, response: FastAPIResponse):
         path="/",
     )
 
+
+def _bg_cleanup_expired_demo_sessions() -> None:
+    try:
+        sb = get_supabase_admin()
+        cleanup_expired_demo_sessions(sb)
+    except Exception:
+        pass
+
+
+@router.post("/judge-demo/sessions")
+def create_judge_demo_session(
+    request: Request,
+    response: FastAPIResponse,
+    background_tasks: BackgroundTasks,
+):
+    request_id = getattr(request.state, "request_id", uuid.uuid4().hex[:12])
+    started = time.perf_counter()
+
+    raw_idem = request.headers.get("X-Idempotency-Key") or request.headers.get("Idempotency-Key")
+    idempotency_key: Optional[str] = None
+    if raw_idem is not None and raw_idem.strip():
+        idempotency_key = raw_idem.strip()
+        if not _IDEMPOTENCY_KEY_RE.match(idempotency_key):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid X-Idempotency-Key format. Use 8-128 alphanumeric, hyphen, or underscore characters.",
+            )
+
+    sb = get_supabase_admin()
+    now_ts = time.time()
+
+    with _idempotency_lock:
+        # Prune expired in-memory idempotency entries (> 15 min)
+        expired_keys = [k for k, (ts, _) in _idempotency_cache.items() if now_ts - ts > 900.0]
+        for k in expired_keys:
+            _idempotency_cache.pop(k, None)
+
+        if idempotency_key and idempotency_key in _idempotency_cache:
+            _, cached = _idempotency_cache[idempotency_key]
+            # Verify the cached session is still active & unrevoked, and rotate a fresh token
+            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            existing = (
+                sb.table("demo_sessions")
+                .select("id, hospital_id, demo_role, demo_department, expires_at")
+                .eq("id", cached["session_id"])
+                .eq("revoked", False)
+                .gt("expires_at", now_iso)
+                .limit(1)
+                .execute()
+            )
+            if existing.data:
+                ds = existing.data[0]
+                fresh_token = secrets.token_urlsafe(32)
+                sb.table("demo_sessions").update(
+                    {"session_token_hash": hash_demo_token(fresh_token), "last_seen_at": utc_now_iso()}
+                ).eq("id", ds["id"]).execute()
+                _set_demo_cookie(response, request, fresh_token)
+                duration_ms = int((time.perf_counter() - started) * 1000)
+                logger.info(
+                    "request_id=%s operation=demo_session_replay demo_mode=true resource_type=demo_session duration_ms=%d",
+                    request_id,
+                    duration_ms,
+                )
+                return {
+                    **cached,
+                    "role": ds["demo_role"],
+                    "department": ds["demo_department"],
+                    "expires_at": ds["expires_at"],
+                    "demo_token": fresh_token,
+                    "idempotent_replay": True,
+                }
+
+        # Check database idempotency_key column if migration 004 has been applied
+        if idempotency_key:
+            try:
+                now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                db_existing = (
+                    sb.table("demo_sessions")
+                    .select("id, hospital_id, demo_role, demo_department, expires_at")
+                    .eq("idempotency_key", idempotency_key)
+                    .eq("revoked", False)
+                    .gt("expires_at", now_iso)
+                    .limit(1)
+                    .execute()
+                )
+                if db_existing.data:
+                    ds = db_existing.data[0]
+                    fresh_token = secrets.token_urlsafe(32)
+                    sb.table("demo_sessions").update(
+                        {"session_token_hash": hash_demo_token(fresh_token), "last_seen_at": utc_now_iso()}
+                    ).eq("id", ds["id"]).execute()
+                    _set_demo_cookie(response, request, fresh_token)
+                    result_payload = {
+                        "session_id": ds["id"],
+                        "hospital_id": ds["hospital_id"],
+                        "hospital_name": "Northside General (Demo)",
+                        "role": ds["demo_role"],
+                        "department": ds["demo_department"],
+                        "expires_at": ds["expires_at"],
+                        "demo_token": fresh_token,
+                        "idempotent_replay": True,
+                    }
+                    _idempotency_cache[idempotency_key] = (now_ts, {k: v for k, v in result_payload.items() if k != "demo_token"})
+                    return result_payload
+            except Exception:
+                # Migration 004 not yet applied; proceed with in-memory idempotency + normal creation
+                pass
+
+        client_ip = request.client.host if request.client else "unknown"
+        recent = [t for t in _demo_rate_limit.get(client_ip, []) if now_ts - t < 60.0]
+        if len(recent) >= 10:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many demo sessions created recently. Please wait a minute and retry.",
+            )
+        recent.append(now_ts)
+        _demo_rate_limit[client_ip] = recent
+
+        hosp_id = str(uuid.uuid4())
+        session_id = str(uuid.uuid4())
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = hash_demo_token(raw_token)
+        expires_at = (datetime.now(timezone.utc) + timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        try:
+            sb.table("hospitals").insert(
+                {
+                    "id": hosp_id,
+                    "name": "Northside General (Demo)",
+                    "slug": f"demo-{uuid.uuid4().hex[:8]}",
+                    "organization_type": "General Hospital (Synthetic Demo)",
+                    "location": "Demo Workspace",
+                    "contact_email": "demo@wardrelay.local",
+                    "timezone": "Asia/Kolkata",
+                    "is_demo": True,
+                }
+            ).execute()
+
+            session_row = {
+                "id": session_id,
+                "hospital_id": hosp_id,
+                "session_token_hash": token_hash,
+                "demo_role": Role.administrator.value,
+                "demo_department": DepartmentName.coordination.value,
+                "revoked": False,
+                "expires_at": expires_at,
+            }
+            if idempotency_key:
+                try:
+                    sb.table("demo_sessions").insert({**session_row, "idempotency_key": idempotency_key}).execute()
+                except Exception:
+                    sb.table("demo_sessions").insert(session_row).execute()
+            else:
+                sb.table("demo_sessions").insert(session_row).execute()
+
+            seed_demo_workspace(sb, hosp_id, session_id)
+        except Exception as exc:
+            try:
+                clear_demo_business_data(sb, hosp_id, session_id)
+                sb.table("hospitals").delete().eq("id", hosp_id).eq("is_demo", True).execute()
+            except Exception:
+                pass
+            logger.exception(
+                "request_id=%s operation=demo_session_create_failed demo_mode=true resource_type=demo_session",
+                request_id,
+            )
+            raise HTTPException(status_code=500, detail=f"Failed to initialize demo workspace: {exc}")
+
+        if idempotency_key:
+            _idempotency_cache[idempotency_key] = (
+                now_ts,
+                {
+                    "session_id": session_id,
+                    "hospital_id": hosp_id,
+                    "hospital_name": "Northside General (Demo)",
+                    "role": Role.administrator.value,
+                    "department": DepartmentName.coordination.value,
+                    "expires_at": expires_at,
+                },
+            )
+
+    _set_demo_cookie(response, request, raw_token)
+    background_tasks.add_task(_bg_cleanup_expired_demo_sessions)
+    duration_ms = int((time.perf_counter() - started) * 1000)
+    logger.info(
+        "request_id=%s operation=demo_session_created demo_mode=true resource_type=demo_session duration_ms=%d",
+        request_id,
+        duration_ms,
+    )
+
     return {
         "session_id": session_id,
         "hospital_id": hosp_id,
@@ -193,6 +345,7 @@ def create_judge_demo_session(request: Request, response: FastAPIResponse):
         "department": DepartmentName.coordination.value,
         "expires_at": expires_at,
         "demo_token": raw_token,
+        "idempotent_replay": False,
     }
 
 
@@ -238,27 +391,43 @@ def switch_judge_demo_role(
 
 
 @router.post("/judge-demo/reset")
-def reset_judge_demo_session(user: UserContext = Depends(get_current_user)):
+def reset_judge_demo_session(request: Request, user: UserContext = Depends(get_current_user)):
     if not user.is_demo or not user.demo_session_id:
         raise HTTPException(status_code=403, detail="Reset is restricted to Judge Demo sessions.")
+    request_id = getattr(request.state, "request_id", uuid.uuid4().hex[:12])
+    started = time.perf_counter()
     sb = get_supabase_admin()
-    clear_demo_business_data(sb, user.hospital_id, user.demo_session_id)
-    seed_demo_workspace(sb, user.hospital_id, user.demo_session_id)
+    with _get_workspace_lock(user.hospital_id):
+        clear_demo_business_data(sb, user.hospital_id, user.demo_session_id)
+        seed_demo_workspace(sb, user.hospital_id, user.demo_session_id)
+    duration_ms = int((time.perf_counter() - started) * 1000)
+    logger.info(
+        "request_id=%s operation=demo_workspace_reset demo_mode=true resource_type=demo_workspace duration_ms=%d",
+        request_id,
+        duration_ms,
+    )
     return {"status": "reset", "message": "Current judge demo workspace restored to initial seed state."}
 
 
 @router.post("/judge-demo/exit")
 def exit_judge_demo_session(
+    request: Request,
     response: FastAPIResponse,
     user: UserContext = Depends(get_current_user),
 ):
     if not user.is_demo or not user.demo_session_id:
         raise HTTPException(status_code=403, detail="Exit demo is restricted to Judge Demo sessions.")
+    request_id = getattr(request.state, "request_id", uuid.uuid4().hex[:12])
     sb = get_supabase_admin()
-    sb.table("demo_sessions").update({"revoked": True}).eq("id", user.demo_session_id).execute()
-    clear_demo_business_data(sb, user.hospital_id, user.demo_session_id)
-    sb.table("hospitals").delete().eq("id", user.hospital_id).eq("is_demo", True).execute()
+    with _get_workspace_lock(user.hospital_id):
+        sb.table("demo_sessions").update({"revoked": True}).eq("id", user.demo_session_id).execute()
+        clear_demo_business_data(sb, user.hospital_id, user.demo_session_id)
+        sb.table("hospitals").delete().eq("id", user.hospital_id).eq("is_demo", True).execute()
     response.delete_cookie(key=DEMO_COOKIE_NAME, path="/")
+    logger.info(
+        "request_id=%s operation=demo_session_exit demo_mode=true resource_type=demo_session",
+        request_id,
+    )
     return {"status": "exited"}
 
 
