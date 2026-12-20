@@ -20,6 +20,11 @@ app.add_middleware(
 )
 
 
+@app.api_route("/", methods=["GET", "HEAD"])
+def root():
+    return {"status": "ok", "service": "wardrelay-api", "health": "/health"}
+
+
 @app.get("/health")
 def health_check():
     return {
