@@ -21,7 +21,7 @@ export default function JudgeDemoPage() {
         session_id: string;
         hospital_name: string;
         demo_token: string;
-      }>("/api/v1/judge-demo/sessions", { method: "POST" });
+      }>("/api/v1/judge-demo/sessions", { method: "POST", timeoutMs: 45000 });
       setDemoToken(res.demo_token);
       await refreshSession();
       toast("Isolated Judge Demo workspace initialized.", "success");

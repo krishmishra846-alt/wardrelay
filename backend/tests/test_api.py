@@ -1,8 +1,28 @@
 from fastapi.testclient import TestClient
-from app.core.auth import get_current_user
+from app.core.auth import get_authenticated_identity, get_current_user
 from app.main import app
-from app.models.schemas import DepartmentName, Role, UserContext
-from app.repositories.supabase_store import get_supabase_store
+from app.models.schemas import (
+    AuditEvent,
+    AuthIdentity,
+    CaseChecklistItem,
+    CaseDocument,
+    CaseStatus,
+    ChecklistItemStatus,
+    DepartmentName,
+    DischargeCase,
+    DocumentExtraction,
+    DocumentProcessingStatus,
+    DocumentType,
+    ExtractedField,
+    Role,
+    SignatureMarker,
+    TaskItem,
+    TaskPriority,
+    TaskStatus,
+    UserContext,
+)
+from app.repositories.supabase_store import get_supabase_store, utc_now_iso
+from app.services.checklist_engine import evaluate_case_readiness
 
 
 class InMemoryTestStore:
@@ -17,24 +37,115 @@ class InMemoryTestStore:
         self.rules = []
         self.members = []
         self.invitations = []
+        self.fail_on_checklist_update = False
 
     def list_cases(self, hospital_id):
         return [c for c in self.cases if c.hospital_id == hospital_id]
 
     def get_case(self, hospital_id, cid):
-        return next((c for c in self.cases if c.hospital_id == hospital_id and (c.id == cid or c.case_code == cid)), None)
+        return next(
+            (c for c in self.cases if c.hospital_id == hospital_id and (c.id == cid or c.case_code == cid)),
+            None,
+        )
+
+    def update_case_status(self, hospital_id, case_id, status):
+        c = self.get_case(hospital_id, case_id)
+        if c:
+            c.status = status
+            c.updated_at = utc_now_iso()
 
     def list_tasks(self, hospital_id, case_id=None):
-        return [t for t in self.tasks if t.hospital_id == hospital_id]
+        return [
+            t
+            for t in self.tasks
+            if t.hospital_id == hospital_id and (case_id is None or t.case_id == case_id)
+        ]
+
+    def get_task(self, hospital_id, task_id):
+        return next((t for t in self.tasks if t.hospital_id == hospital_id and t.id == task_id), None)
+
+    def update_task(self, hospital_id, task_id, updates):
+        task = self.get_task(hospital_id, task_id)
+        assert task is not None
+        for k, v in updates.items():
+            if k == "status":
+                task.status = TaskStatus(v)
+            elif k == "priority":
+                task.priority = TaskPriority(v)
+            elif hasattr(task, k):
+                setattr(task, k, v)
+        return task
 
     def list_documents(self, hospital_id, case_id=None):
-        return [d for d in self.documents if d.hospital_id == hospital_id]
+        return [
+            d
+            for d in self.documents
+            if d.hospital_id == hospital_id and (case_id is None or d.case_id == case_id)
+        ]
+
+    def list_extractions(self, hospital_id, case_id=None):
+        return [
+            e
+            for e in self.extractions
+            if e.hospital_id == hospital_id and (case_id is None or e.case_id == case_id)
+        ]
 
     def list_audit_events(self, hospital_id, case_id=None):
-        return [a for a in self.audit_events if a.hospital_id == hospital_id]
+        return [
+            a
+            for a in self.audit_events
+            if a.hospital_id == hospital_id and (case_id is None or a.case_id == case_id)
+        ]
+
+    def add_audit(
+        self,
+        hospital_id,
+        actor_id,
+        actor_name,
+        actor_role,
+        event_type,
+        summary,
+        case_id=None,
+        case_code=None,
+        is_mock=False,
+    ):
+        ev = AuditEvent(
+            id=f"aud-{len(self.audit_events) + 1}",
+            hospital_id=hospital_id,
+            case_id=case_id,
+            case_code=case_code,
+            actor_id=actor_id,
+            actor_name=actor_name,
+            actor_role=actor_role,
+            event_type=event_type,
+            summary=summary,
+            is_mock=is_mock,
+            created_at=utc_now_iso(),
+        )
+        self.audit_events.append(ev)
+        return ev
 
     def list_checklist_items(self, hospital_id, case_id=None):
-        return [i for i in self.checklist_items if i.hospital_id == hospital_id]
+        return [
+            i
+            for i in self.checklist_items
+            if i.hospital_id == hospital_id and (case_id is None or i.case_id == case_id)
+        ]
+
+    def update_checklist_item(self, hospital_id, item_id, updates):
+        if self.fail_on_checklist_update:
+            raise RuntimeError("Simulated database failure on checklist update")
+        item = next(
+            (i for i in self.checklist_items if i.hospital_id == hospital_id and i.id == item_id),
+            None,
+        )
+        assert item is not None
+        for k, v in updates.items():
+            if k == "status":
+                item.status = ChecklistItemStatus(v)
+            elif hasattr(item, k):
+                setattr(item, k, v)
+        return item
 
     def list_review_events(self, hospital_id, case_id=None):
         return [r for r in self.review_events if r.hospital_id == hospital_id]
@@ -43,15 +154,106 @@ class InMemoryTestStore:
 client = TestClient(app)
 
 
+def _seed_store_with_case_and_task(hospital_id="hosp-demo-a", dept=DepartmentName.nursing):
+    store = InMemoryTestStore()
+    now = utc_now_iso()
+    case = DischargeCase(
+        id="case-1",
+        hospital_id=hospital_id,
+        case_code="WR-DEMO-001",
+        patient_display_name="Aarav Mehta",
+        patient_code="DEMO-P-001",
+        ward="Ward B",
+        bed="204",
+        admission_reference="ADM-DEMO-001",
+        assigned_coordinator="Maya Patil",
+        status=CaseStatus.blocked,
+        owner_department=DepartmentName.coordination,
+        created_at=now,
+        updated_at=now,
+    )
+    chk = CaseChecklistItem(
+        id="chk-1",
+        hospital_id=hospital_id,
+        case_id="case-1",
+        rule_id="rule-1",
+        title="Nursing clearance attested",
+        owner_department=dept,
+        required=True,
+        status=ChecklistItemStatus.blocked,
+    )
+    task = TaskItem(
+        id="task-1",
+        hospital_id=hospital_id,
+        case_id="case-1",
+        case_code="WR-DEMO-001",
+        title="Confirm nursing clearance signature",
+        department=dept,
+        assigned_to=None,
+        assigned_to_name="Ravi Shah",
+        priority=TaskPriority.high,
+        status=TaskStatus.todo,
+        due_at=now,
+        overdue=True,
+        checklist_item_id="chk-1",
+        created_at=now,
+        updated_at=now,
+    )
+    store.cases.append(case)
+    store.checklist_items.append(chk)
+    store.tasks.append(task)
+    return store
+
+
 def test_health():
     res = client.get("/health")
     assert res.status_code == 200
     assert res.json()["status"] == "ok"
 
 
+def test_cors_allows_production_and_preview_origins_without_wildcard():
+    for origin in (
+        "https://wardrelay.vercel.app",
+        "https://wardrelay-nk46m5t4z-quanta23.vercel.app",
+        "http://localhost:3000",
+    ):
+        res = client.options(
+            "/api/v1/tasks/task-1",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "PATCH",
+                "Access-Control-Request-Headers": "content-type,x-judge-demo-token",
+            },
+        )
+        assert res.status_code == 200
+        assert res.headers.get("access-control-allow-origin") == origin
+        assert res.headers.get("access-control-allow-origin") != "*"
+        assert res.headers.get("access-control-allow-credentials") == "true"
+
+
 def test_unauthenticated_rejected():
     app.dependency_overrides.clear()
     res = client.get("/api/v1/cases")
+    assert res.status_code == 401
+
+
+def test_expired_demo_token_rejected(monkeypatch):
+    class _EmptyRes:
+        data = []
+
+    class _FakeQuery:
+        def select(self, *_a): return self
+        def eq(self, *_a): return self
+        def gt(self, *_a): return self
+        def limit(self, *_a): return self
+        def execute(self): return _EmptyRes()
+
+    class _FakeSB:
+        def table(self, _name): return _FakeQuery()
+
+    monkeypatch.setattr("app.core.auth.get_supabase_admin", lambda: _FakeSB())
+    app.dependency_overrides.clear()
+    res = client.get("/api/v1/tasks", headers={"X-Judge-Demo-Token": "expired-token-123"})
     assert res.status_code == 401
 
 
@@ -78,6 +280,210 @@ def test_fresh_hospital_dashboard_returns_zeros():
         assert body["recent_cases"] == []
     finally:
         app.dependency_overrides.clear()
+
+
+def test_task_valid_transitions_audit_and_readiness_update():
+    store = _seed_store_with_case_and_task(hospital_id="hosp-demo-a")
+    app.dependency_overrides[get_supabase_store] = lambda: store
+    app.dependency_overrides[get_current_user] = lambda: UserContext(
+        user_id="demo-nurse",
+        name="Ravi Shah (Demo)",
+        email="judge@demo.wardrelay",
+        role=Role.nurse,
+        department=DepartmentName.nursing,
+        hospital_id="hosp-demo-a",
+        hospital_name="Northside General (Demo)",
+        is_demo=True,
+        demo_session_id="ds-a",
+    )
+    try:
+        # "My tasks" matches Ravi Shah in demo mode
+        r_mine = client.get("/api/v1/tasks?assigned_to_me=true")
+        assert r_mine.status_code == 200
+        assert len(r_mine.json()) == 1
+
+        # To Do -> In Progress
+        r_start = client.patch(
+            "/api/v1/tasks/task-1",
+            json={"status": "in_progress", "expected_status": "todo"},
+        )
+        assert r_start.status_code == 200
+        assert r_start.json()["status"] == "in_progress"
+
+        # Stale expected_status rejected with 409 Conflict
+        r_conflict = client.patch(
+            "/api/v1/tasks/task-1",
+            json={"status": "in_progress", "expected_status": "todo"},
+        )
+        assert r_conflict.status_code == 409
+
+        # In Progress -> Done updates checklist + recomputes readiness + logs audits
+        r_done = client.patch(
+            "/api/v1/tasks/task-1",
+            json={"status": "done", "expected_status": "in_progress", "completion_note": "Signed"},
+        )
+        assert r_done.status_code == 200
+        body = r_done.json()
+        assert body["status"] == "done"
+        assert body["overdue"] is False
+        assert body["completed_by"] == "Ravi Shah (Demo)"
+        assert store.checklist_items[0].status == ChecklistItemStatus.confirmed
+        assert store.cases[0].status == CaseStatus.ready_for_human_review
+        assert len(store.audit_events) == 2
+
+        # Completed task cannot transition back -> 400
+        r_invalid = client.patch("/api/v1/tasks/task-1", json={"status": "todo"})
+        assert r_invalid.status_code == 400
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_task_unauthorized_role_and_cross_workspace_blocked():
+    store = _seed_store_with_case_and_task(hospital_id="hosp-demo-a", dept=DepartmentName.nursing)
+    app.dependency_overrides[get_supabase_store] = lambda: store
+    try:
+        # Pharmacy user in same workspace cannot update Nursing task -> 403
+        app.dependency_overrides[get_current_user] = lambda: UserContext(
+            user_id="demo-pharm",
+            name="Ananya Khan (Demo)",
+            email="judge@demo.wardrelay",
+            role=Role.pharmacy,
+            department=DepartmentName.pharmacy,
+            hospital_id="hosp-demo-a",
+            hospital_name="Northside General (Demo)",
+            is_demo=True,
+        )
+        r_403 = client.patch("/api/v1/tasks/task-1", json={"status": "in_progress"})
+        assert r_403.status_code == 403
+
+        # Different workspace (Judge B) cannot see or update Judge A task -> 404
+        app.dependency_overrides[get_current_user] = lambda: UserContext(
+            user_id="demo-admin-b",
+            name="Alex Morgan (Demo)",
+            email="judge@demo.wardrelay",
+            role=Role.administrator,
+            department=DepartmentName.coordination,
+            hospital_id="hosp-demo-b",
+            hospital_name="Other Demo",
+            is_demo=True,
+        )
+        r_404 = client.patch("/api/v1/tasks/task-1", json={"status": "in_progress"})
+        assert r_404.status_code == 404
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_task_db_failure_rolls_back_task_state():
+    store = _seed_store_with_case_and_task(hospital_id="hosp-a")
+    store.fail_on_checklist_update = True
+    app.dependency_overrides[get_supabase_store] = lambda: store
+    app.dependency_overrides[get_current_user] = lambda: UserContext(
+        user_id="u-admin",
+        name="Admin",
+        email="admin@a.org",
+        role=Role.administrator,
+        department=DepartmentName.coordination,
+        hospital_id="hosp-a",
+        hospital_name="Hospital A",
+    )
+    try:
+        res = client.patch(
+            "/api/v1/tasks/task-1",
+            json={"status": "done", "expected_status": "todo"},
+        )
+        assert res.status_code == 500
+        # Task row must remain reverted to `todo` rather than partially saved as `done`
+        assert store.tasks[0].status == TaskStatus.todo
+        assert store.tasks[0].completed_at is None
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_document_upload_validation():
+    store = _seed_store_with_case_and_task(hospital_id="hosp-a")
+    app.dependency_overrides[get_supabase_store] = lambda: store
+    app.dependency_overrides[get_current_user] = lambda: UserContext(
+        user_id="u-coord",
+        name="Coord",
+        email="coord@a.org",
+        role=Role.ward_coordinator,
+        department=DepartmentName.coordination,
+        hospital_id="hosp-a",
+        hospital_name="Hospital A",
+    )
+    try:
+        r_ext = client.post(
+            "/api/v1/cases/case-1/documents",
+            files={"file": ("malware.exe", b"MZ...", "application/octet-stream")},
+        )
+        assert r_ext.status_code == 400
+
+        r_magic = client.post(
+            "/api/v1/cases/case-1/documents",
+            files={"file": ("fake.pdf", b"NOT_A_REAL_PDF", "application/pdf")},
+        )
+        assert r_magic.status_code == 400
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_checklist_readiness_requires_human_confirmation():
+    now = utc_now_iso()
+    item = CaseChecklistItem(
+        id="chk-adm",
+        hospital_id="hosp-a",
+        case_id="case-1",
+        rule_id="r-1",
+        title="Admission record present",
+        document_type=DocumentType.admission_record,
+        owner_department=DepartmentName.documents,
+        required=True,
+        status=ChecklistItemStatus.not_found,
+    )
+    doc = CaseDocument(
+        id="doc-1",
+        hospital_id="hosp-a",
+        case_id="case-1",
+        filename="admission.pdf",
+        content_type="application/pdf",
+        size_bytes=123,
+        file_hash="abc",
+        storage_key="hosp-a/case-1/doc.pdf",
+        uploaded_by="Coord",
+        uploaded_by_role=Role.ward_coordinator,
+        processing_status=DocumentProcessingStatus.needs_review,
+        detected_type=DocumentType.admission_record,
+        created_at=now,
+        updated_at=now,
+    )
+    ext = DocumentExtraction(
+        id="ext-1",
+        document_id="doc-1",
+        case_id="case-1",
+        hospital_id="hosp-a",
+        document_type=DocumentType.admission_record,
+        signature_marker=SignatureMarker.present,
+        fields=[
+            ExtractedField(
+                key="case_ref",
+                label="Case Reference",
+                value="WR-1001",
+                confidence=0.95,
+                page=1,
+                snippet="Case Reference: WR-1001",
+            )
+        ],
+        model_used="gemini-2.5-flash",
+        created_at=now,
+        updated_at=now,
+    )
+    updated, status_after_ai = evaluate_case_readiness(CaseStatus.pending, [item], [doc], [ext], [])
+    assert updated[0].status == ChecklistItemStatus.needs_confirmation
+    assert status_after_ai == CaseStatus.in_progress
+
+    updated[0].status = ChecklistItemStatus.confirmed
+    _, status_after_human = evaluate_case_readiness(status_after_ai, updated, [doc], [ext], [])
+    assert status_after_human == CaseStatus.ready_for_human_review
 
 
 def test_cross_tenant_isolation_and_rbac():
@@ -159,9 +565,6 @@ def test_real_user_cannot_call_demo_role_or_reset():
 
 
 def test_demo_session_cannot_onboard_real_hospital():
-    from app.core.auth import get_authenticated_identity
-    from app.models.schemas import AuthIdentity
-
     app.dependency_overrides[get_authenticated_identity] = lambda: AuthIdentity(
         user_id="demo-1",
         email="judge@demo.wardrelay",

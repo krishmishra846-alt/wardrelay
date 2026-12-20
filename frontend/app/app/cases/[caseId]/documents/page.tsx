@@ -54,6 +54,7 @@ export default function CaseDocumentsPage() {
         const created = await apiFetch<CaseDocument>(`/api/v1/cases/${caseId}/documents`, {
           method: "POST",
           body: formData,
+          timeoutMs: 45000,
         });
         if (created.is_duplicate) {
           toast(
@@ -65,6 +66,7 @@ export default function CaseDocumentsPage() {
         }
       }
       load();
+      if (typeof window !== "undefined") window.dispatchEvent(new Event("wardrelay:mutated"));
     } catch (err) {
       toast(err instanceof Error ? err.message : "Upload failed", "error");
     } finally {
@@ -76,8 +78,9 @@ export default function CaseDocumentsPage() {
   const handleExtract = async (docId: string) => {
     setExtractingId(docId);
     try {
-      await apiFetch(`/api/v1/documents/${docId}/extract`, { method: "POST" });
+      await apiFetch(`/api/v1/documents/${docId}/extract`, { method: "POST", timeoutMs: 45000 });
       toast("AI extraction complete — please review and confirm extracted fields.", "success");
+      if (typeof window !== "undefined") window.dispatchEvent(new Event("wardrelay:mutated"));
       router.push(`/app/documents/${docId}/review`);
     } catch (err) {
       toast(err instanceof Error ? err.message : "Extraction failed", "error");
@@ -91,6 +94,7 @@ export default function CaseDocumentsPage() {
     try {
       await apiFetch(`/api/v1/documents/${docId}`, { method: "DELETE" });
       toast(`Deleted ${filename}.`, "info");
+      if (typeof window !== "undefined") window.dispatchEvent(new Event("wardrelay:mutated"));
       load();
     } catch (err) {
       toast(err instanceof Error ? err.message : "Could not delete document", "error");

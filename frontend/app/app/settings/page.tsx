@@ -23,7 +23,7 @@ import type {
 } from "@/types/wardrelay";
 
 export default function SettingsPage() {
-  const { role, user, signOut, toast } = useRole();
+  const { role, user, isDemoSession, signOut, toast } = useRole();
 
   const [tab, setTab] = useState<"rules" | "team" | "hospital" | "profile">("rules");
   const [rules, setRules] = useState<ChecklistRule[]>([]);
@@ -46,13 +46,14 @@ export default function SettingsPage() {
   const [newPassword, setNewPassword] = useState("");
 
   const isAdmin = role === "administrator";
+  const canManageTeam = isAdmin && !isDemoSession;
 
   const load = () => {
     Promise.all([
       apiFetch<ChecklistRule[]>("/api/v1/settings/checklist-rules"),
       apiFetch<TeamMember[]>("/api/v1/settings/team"),
       apiFetch<HospitalProfile>("/api/v1/settings/hospital"),
-      isAdmin ? apiFetch<InvitationItem[]>("/api/v1/settings/invitations") : Promise.resolve([]),
+      canManageTeam ? apiFetch<InvitationItem[]>("/api/v1/settings/invitations") : Promise.resolve([]),
     ])
       .then(([r, m, h, invs]) => {
         setRules(r);
@@ -60,7 +61,9 @@ export default function SettingsPage() {
         setHospital(h);
         setInvitations(invs);
       })
-      .catch(() => {})
+      .catch((err) => {
+        toast(err instanceof Error ? err.message : "Failed to load workspace settings", "error");
+      })
       .finally(() => setLoading(false));
   };
 
@@ -384,7 +387,14 @@ export default function SettingsPage() {
         </div>
       ) : tab === "team" ? (
         <div className="space-y-5">
-          {isAdmin && (
+          {isDemoSession && (
+            <Card className="p-4 border-amber-200 bg-amber-50/70 text-xs text-amber-900">
+              <strong>Synthetic Judge Demo Roster:</strong> Changes to real team memberships and email
+              invitations are disabled inside isolated demo sessions. Use the top-right Demo Role menu
+              to switch perspectives.
+            </Card>
+          )}
+          {canManageTeam && (
             <Card className="p-5">
               <h2 className="text-sm font-semibold text-[#192F36] mb-3 flex items-center gap-2">
                 <UserPlus className="h-4 w-4 text-[#147D78]" />
@@ -459,7 +469,7 @@ export default function SettingsPage() {
                       <td className="py-3 px-4 text-[#718389]">{m.department}</td>
                       <td className="py-3 px-4">
                         <select
-                          disabled={!isAdmin}
+                          disabled={!canManageTeam}
                           value={m.role}
                           onChange={(e) => handleRoleChange(m.id, e.target.value as Role)}
                           className="rounded-lg border border-[#E3ECE9] bg-white px-2.5 py-1.5 text-xs font-medium disabled:opacity-60"
@@ -473,7 +483,7 @@ export default function SettingsPage() {
                       </td>
                       <td className="py-3 px-4 text-right space-x-2">
                         <StatusChip status={m.status === "active" ? "active" : "blocked"} label={m.status} />
-                        {isAdmin && m.user_id !== user?.user_id && (
+                        {canManageTeam && m.user_id !== user?.user_id && (
                           <button
                             type="button"
                             onClick={() => handleToggleMemberStatus(m)}
@@ -490,7 +500,7 @@ export default function SettingsPage() {
             </div>
           </Card>
 
-          {isAdmin && invitations.length > 0 && (
+          {canManageTeam && invitations.length > 0 && (
             <Card className="p-5 space-y-2.5">
               <h3 className="text-sm font-semibold text-[#192F36]">Invitations</h3>
               {invitations.map((inv) => (

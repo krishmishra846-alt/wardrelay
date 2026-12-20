@@ -1,14 +1,16 @@
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 
 export const API_BASE =
-  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") || "http://localhost:8000";
+  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/+$/, "") || "http://localhost:8000";
 
 const DEMO_TOKEN_KEY = "wardrelay_demo_token";
+const DEFAULT_TIMEOUT_MS = 25000;
 
 export function setDemoToken(token: string): void {
   if (typeof window === "undefined") return;
   window.sessionStorage.setItem(DEMO_TOKEN_KEY, token);
-  document.cookie = `wardrelay_demo_active=1; path=/; max-age=${12 * 3600}; SameSite=Lax`;
+  const secureFlag = window.location.protocol === "https:" ? "; Secure" : "";
+  document.cookie = `wardrelay_demo_active=1; path=/; max-age=${12 * 3600}; SameSite=Lax${secureFlag}`;
 }
 
 export function getDemoToken(): string | null {
@@ -27,12 +29,32 @@ export class ApiError extends Error {
   constructor(status: number, message: string) {
     super(message);
     this.status = status;
+    this.name = "ApiError";
   }
 }
 
-export async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const headers = new Headers(options.headers || {});
-  if (!(options.body instanceof FormData) && !headers.has("Content-Type")) {
+export interface ApiFetchOptions extends RequestInit {
+  timeoutMs?: number;
+}
+
+function defaultMessageForStatus(status: number): string {
+  if (status === 401) return "Your session has expired. Sign in or relaunch the interactive demo.";
+  if (status === 403) return "Permission denied for your current role.";
+  if (status === 404) return "Requested record was not found or was removed.";
+  if (status === 409) return "This item changed concurrently. Refresh and try again.";
+  if (status === 429) return "Too many requests in a short window. Wait a moment and retry.";
+  if (status >= 500) {
+    return `Backend service temporarily unavailable (HTTP ${status}). Wait a moment and retry.`;
+  }
+  return `Request failed (${status})`;
+}
+
+export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): Promise<T> {
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: callerSignal, ...fetchOptions } = options;
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  const headers = new Headers(fetchOptions.headers || {});
+
+  if (!(fetchOptions.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
 
@@ -54,25 +76,78 @@ export async function apiFetch<T>(path: string, options: RequestInit = {}): Prom
     }
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-    credentials: "include",
-    cache: "no-store",
-  });
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
 
-  if (!res.ok) {
-    let detail = `Request failed (${res.status})`;
-    try {
-      const errBody = await res.json();
-      if (errBody?.detail) detail = errBody.detail;
-    } catch {
-      // ignore parse failure
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      clearTimeout(timer);
+      controller.abort();
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
     }
-    throw new ApiError(res.status, detail);
   }
 
-  return res.json() as Promise<T>;
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${normalizedPath}`, {
+      ...fetchOptions,
+      headers,
+      credentials: "include",
+      cache: "no-store",
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError(
+        408,
+        "Request timed out while waiting for the WardRelay backend (server may be waking up). Please retry."
+      );
+    }
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new ApiError(499, "Request was cancelled.");
+    }
+    throw new ApiError(
+      0,
+      "Cannot connect to WardRelay backend API. Check your network connection or wait a moment for the server to respond."
+    );
+  } finally {
+    clearTimeout(timer);
+    if (callerSignal) {
+      callerSignal.removeEventListener("abort", onCallerAbort);
+    }
+  }
+
+  const rawText = await res.text().catch(() => "");
+  let parsedBody: unknown = null;
+  if (rawText) {
+    try {
+      parsedBody = JSON.parse(rawText);
+    } catch {
+      parsedBody = null;
+    }
+  }
+
+  if (!res.ok) {
+    const serverDetail =
+      parsedBody && typeof parsedBody === "object" && "detail" in parsedBody
+        ? String((parsedBody as { detail?: unknown }).detail || "").trim()
+        : "";
+    throw new ApiError(res.status, serverDetail || defaultMessageForStatus(res.status));
+  }
+
+  if (!rawText) {
+    return {} as T;
+  }
+  if (parsedBody === null) {
+    throw new ApiError(502, "Unexpected non-JSON response received from WardRelay API.");
+  }
+  return parsedBody as T;
 }
 
 export function getDocumentContentUrl(documentId: string): string {

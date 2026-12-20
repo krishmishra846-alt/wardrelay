@@ -74,7 +74,12 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
 
   const toast = useCallback((message: string, type: "success" | "error" | "info" = "info") => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    setToasts((prev) => [...prev, { id, type, message }]);
+    setToasts((prev) => {
+      if (prev.some((t) => t.message === message && t.type === type)) {
+        return prev;
+      }
+      return [...prev, { id, type, message }];
+    });
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4200);

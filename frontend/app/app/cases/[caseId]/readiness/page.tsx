@@ -53,6 +53,7 @@ export default function CaseReadinessPage() {
         body: JSON.stringify({ status: "confirmed" }),
       });
       toast("Requirement confirmed by human attestation.", "success");
+      if (typeof window !== "undefined") window.dispatchEvent(new Event("wardrelay:mutated"));
       load();
     } catch (err) {
       toast(err instanceof Error ? err.message : "Permission denied or confirmation failed", "error");
@@ -76,6 +77,7 @@ export default function CaseReadinessPage() {
         }),
       });
       toast(`Created ${item.owner_department} task for ${item.title}.`, "success");
+      if (typeof window !== "undefined") window.dispatchEvent(new Event("wardrelay:mutated"));
       load();
     } catch (err) {
       toast(err instanceof Error ? err.message : "Could not create task", "error");

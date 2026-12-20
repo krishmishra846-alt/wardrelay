@@ -112,17 +112,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (!user) return;
-    apiFetch<NotificationSummary>("/api/v1/dashboard/summary?range_days=today")
-      .then((res) => setNotifData(res.needs_attention))
-      .catch(() => {});
-    apiFetch<{ items: DischargeCase[] }>("/api/v1/cases?page_size=20")
-      .then((res) => {
-        setCasesList(res.items);
-        if (!copilotCaseCode && res.items.length > 0) {
-          setCopilotCaseCode(res.items[0].case_code);
-        }
-      })
-      .catch(() => {});
+    const refreshHeaderContext = () => {
+      apiFetch<NotificationSummary>("/api/v1/dashboard/summary?range_days=today")
+        .then((res) => setNotifData(res.needs_attention))
+        .catch(() => {});
+      apiFetch<{ items: DischargeCase[] }>("/api/v1/cases?page_size=20")
+        .then((res) => {
+          setCasesList(res.items);
+          if (!copilotCaseCode && res.items.length > 0) {
+            setCopilotCaseCode(res.items[0].case_code);
+          }
+        })
+        .catch(() => {});
+    };
+    refreshHeaderContext();
+    window.addEventListener("wardrelay:mutated", refreshHeaderContext);
+    return () => window.removeEventListener("wardrelay:mutated", refreshHeaderContext);
   }, [user, pathname, copilotCaseCode, setCopilotCaseCode]);
 
   useEffect(() => {
@@ -172,7 +177,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         },
       ]);
     } catch (err) {
-      toast(err instanceof Error ? err.message : "Copilot request failed", "error");
+      const msg = err instanceof Error ? err.message : "Copilot request failed";
+      toast(msg, "error");
+      setCopilotMessages((prev) => [
+        ...prev,
+        { role: "assistant", text: `Unable to reach WardRelay Copilot: ${msg}`, refused: true },
+      ]);
     } finally {
       setCopilotLoading(false);
     }

@@ -80,27 +80,39 @@ def _recompute_case(store: SupabaseStore, hospital_id: str, case_id: str) -> tup
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
     items = store.list_checklist_items(hospital_id, case.id)
+    orig_by_id = {i.id: i for i in items}
     docs = store.list_documents(hospital_id, case.id)
     exts = store.list_extractions(hospital_id, case.id)
     tasks = store.list_tasks(hospital_id, case.id)
 
     updated_items, new_status = evaluate_case_readiness(case.status, items, docs, exts, tasks)
     for item in updated_items:
-        store.update_checklist_item(
-            hospital_id,
-            item.id,
-            {
-                "status": item.status.value,
-                "evidence_document_id": item.evidence_document_id,
-                "evidence_label": item.evidence_label,
-                "evidence_page": item.evidence_page,
-                "evidence_snippet": item.evidence_snippet,
-                "blocker_reason": item.blocker_reason,
-            },
-        )
-    store.update_case_status(hospital_id, case.id, new_status)
-    case.status = new_status
-    case.updated_at = utc_now_iso()
+        orig = orig_by_id.get(item.id)
+        if (
+            orig is None
+            or orig.status != item.status
+            or orig.evidence_document_id != item.evidence_document_id
+            or orig.evidence_label != item.evidence_label
+            or orig.evidence_page != item.evidence_page
+            or orig.evidence_snippet != item.evidence_snippet
+            or orig.blocker_reason != item.blocker_reason
+        ):
+            store.update_checklist_item(
+                hospital_id,
+                item.id,
+                {
+                    "status": item.status.value,
+                    "evidence_document_id": item.evidence_document_id,
+                    "evidence_label": item.evidence_label,
+                    "evidence_page": item.evidence_page,
+                    "evidence_snippet": item.evidence_snippet,
+                    "blocker_reason": item.blocker_reason,
+                },
+            )
+    if new_status != case.status:
+        store.update_case_status(hospital_id, case.id, new_status)
+        case.status = new_status
+        case.updated_at = utc_now_iso()
     return case, updated_items
 
 
@@ -955,6 +967,17 @@ def confirm_checklist_item(
 
 
 # ---------- Tasks ----------
+ALLOWED_TASK_TRANSITIONS = {
+    TaskStatus.todo: {TaskStatus.in_progress, TaskStatus.done},
+    TaskStatus.in_progress: {TaskStatus.done, TaskStatus.todo},
+    TaskStatus.done: set(),
+}
+
+
+def _norm_staff_name(name: Optional[str]) -> str:
+    return (name or "").replace(" (Demo)", "").strip().lower()
+
+
 @router.get("/tasks")
 def list_tasks(
     department: Optional[DepartmentName] = Query(default=None),
@@ -967,7 +990,13 @@ def list_tasks(
     if department:
         tasks = [t for t in tasks if t.department == department]
     if assigned_to_me:
-        tasks = [t for t in tasks if t.assigned_to == user.user_id or t.assigned_to_name == user.name]
+        me_norm = _norm_staff_name(user.name)
+        tasks = [
+            t
+            for t in tasks
+            if t.assigned_to == user.user_id
+            or (me_norm and _norm_staff_name(t.assigned_to_name) == me_norm)
+        ]
     return tasks
 
 
@@ -1033,42 +1062,118 @@ def update_task(
         raise HTTPException(status_code=404, detail="Task not found")
 
     require_task_update(user, task.department)
-    now = utc_now_iso()
-    updates: dict = {"updated_at": now}
+
+    if payload.expected_status is not None and task.status != payload.expected_status:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Task '{task.title}' is currently '{task.status.value.replace('_', ' ')}' "
+                f"(expected '{payload.expected_status.value.replace('_', ' ')}'). Refresh to see the latest board."
+            ),
+        )
+
+    if (
+        payload.status is None
+        and payload.priority is None
+        and payload.due_at is None
+        and payload.completion_note is None
+    ):
+        raise HTTPException(status_code=400, detail="No valid task updates supplied.")
 
     if payload.status is not None:
+        if payload.status == task.status:
+            if payload.priority is None and payload.due_at is None and payload.completion_note is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Task '{task.title}' is already '{task.status.value.replace('_', ' ')}'.",
+                )
+        elif payload.status not in ALLOWED_TASK_TRANSITIONS[task.status]:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid task transition from '{task.status.value}' to '{payload.status.value}'.",
+            )
+
+    now = utc_now_iso()
+    updates: dict = {"updated_at": now}
+    rollback_task_fields: dict = {
+        "status": task.status.value,
+        "priority": task.priority.value,
+        "due_at": task.due_at,
+        "overdue": task.overdue,
+        "completion_note": task.completion_note,
+        "completed_by": task.completed_by,
+        "completed_at": task.completed_at,
+        "updated_at": task.updated_at,
+    }
+
+    if payload.status is not None and payload.status != task.status:
         updates["status"] = payload.status.value
         if payload.status == TaskStatus.done:
             updates["completed_by"] = user.name
             updates["completed_at"] = now
             updates["overdue"] = False
             updates["completion_note"] = payload.completion_note or task.completion_note
-            if task.checklist_item_id:
-                store.update_checklist_item(
-                    user.hospital_id,
-                    task.checklist_item_id,
-                    {
-                        "status": ChecklistItemStatus.confirmed.value,
-                        "confirmed_by": user.name,
-                        "confirmed_at": now,
-                        "blocker_reason": None,
-                    },
-                )
+        else:
+            updates["completed_by"] = None
+            updates["completed_at"] = None
+
     if payload.priority is not None:
         updates["priority"] = payload.priority.value
+    if payload.due_at is not None:
+        updates["due_at"] = payload.due_at
+        try:
+            due_dt = datetime.fromisoformat(payload.due_at.replace("Z", "+00:00"))
+            updates["overdue"] = due_dt < datetime.now(timezone.utc) and (payload.status or task.status) != TaskStatus.done
+        except Exception:
+            pass
+    if payload.completion_note is not None and "completion_note" not in updates:
+        updates["completion_note"] = payload.completion_note
 
     updated = store.update_task(user.hospital_id, task_id, updates)
-    store.add_audit(
-        hospital_id=user.hospital_id,
-        actor_id=user.user_id,
-        actor_name=user.name,
-        actor_role=user.role.value,
-        event_type="task_updated",
-        summary=f"Updated '{task.title}' to {updated.status.value}",
-        case_id=task.case_id,
-        case_code=task.case_code,
-    )
-    _recompute_case(store, user.hospital_id, task.case_id)
+    try:
+        if payload.status == TaskStatus.done and task.checklist_item_id:
+            store.update_checklist_item(
+                user.hospital_id,
+                task.checklist_item_id,
+                {
+                    "status": ChecklistItemStatus.confirmed.value,
+                    "confirmed_by": user.name,
+                    "confirmed_at": now,
+                    "blocker_reason": None,
+                },
+            )
+
+        summary_parts = []
+        if payload.status is not None and payload.status != task.status:
+            summary_parts.append(f"status -> {updated.status.value}")
+        if payload.priority is not None and payload.priority != task.priority:
+            summary_parts.append(f"priority -> {updated.priority.value}")
+        if payload.due_at is not None and payload.due_at != task.due_at:
+            summary_parts.append(f"due -> {payload.due_at[:10]}")
+        change_desc = ", ".join(summary_parts) or f"updated to {updated.status.value}"
+
+        store.add_audit(
+            hospital_id=user.hospital_id,
+            actor_id=user.user_id,
+            actor_name=user.name,
+            actor_role=user.role.value,
+            event_type="task_updated",
+            summary=f"Updated '{task.title}' ({change_desc})",
+            case_id=task.case_id,
+            case_code=task.case_code,
+        )
+        _recompute_case(store, user.hospital_id, task.case_id)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        try:
+            store.update_task(user.hospital_id, task_id, rollback_task_fields)
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to persist task update cleanly; reverted change. ({exc})",
+        )
     return updated
 
 
@@ -1416,6 +1521,31 @@ def get_team_members(
     user: UserContext = Depends(get_current_user),
     store: SupabaseStore = Depends(get_supabase_store),
 ):
+    if user.is_demo:
+        from app.models.schemas import TeamMember
+
+        demo_roster = [
+            ("demo-m-1", "Alex Morgan (Demo)", "alex.morgan@demo.wardrelay", Role.administrator, DepartmentName.coordination, "Demo Hospital Administrator"),
+            ("demo-m-2", "Maya Patil", "maya.patil@demo.wardrelay", Role.ward_coordinator, DepartmentName.coordination, "Ward Coordinator"),
+            ("demo-m-3", "Ravi Shah", "ravi.shah@demo.wardrelay", Role.nurse, DepartmentName.nursing, "Charge Nurse"),
+            ("demo-m-4", "Ananya Khan", "ananya.khan@demo.wardrelay", Role.pharmacy, DepartmentName.pharmacy, "Clinical Pharmacist"),
+            ("demo-m-5", "Sneha Rao", "sneha.rao@demo.wardrelay", Role.billing, DepartmentName.billing, "Billing Specialist"),
+            ("demo-m-6", "Dr. Vikram Nair", "vikram.nair@demo.wardrelay", Role.clinician, DepartmentName.clinician, "Attending Clinician"),
+        ]
+        return [
+            TeamMember(
+                id=mid,
+                hospital_id=user.hospital_id,
+                user_id=mid,
+                name=name,
+                email=email,
+                role=role,
+                department=dept,
+                designation=desig,
+                status="active",
+            )
+            for mid, name, email, role, dept, desig in demo_roster
+        ]
     return store.list_members(user.hospital_id)
 
 
@@ -1513,4 +1643,10 @@ def ai_assist(
         case = store.get_case(user.hospital_id, payload.case_id)
         if case:
             items = store.list_checklist_items(user.hospital_id, case.id)
-    return run_ai_assist(payload.prompt, case, items, allow_demo_fallback=user.is_demo)
+    try:
+        return run_ai_assist(payload.prompt, case, items, allow_demo_fallback=user.is_demo)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"AI Copilot could not reach model provider: {exc}",
+        )

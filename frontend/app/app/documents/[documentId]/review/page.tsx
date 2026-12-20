@@ -59,23 +59,27 @@ export default function DocumentReviewPage() {
   useEffect(() => {
     let objectUrl: string | null = null;
     const fetchProtectedBlob = async () => {
-      const headers = new Headers();
-      const supabase = getSupabaseBrowserClient();
-      const token = supabase ? (await supabase.auth.getSession()).data.session?.access_token : null;
-      if (token) {
-        headers.set("Authorization", `Bearer ${token}`);
-      } else {
-        const demoToken = getDemoToken();
-        if (demoToken) headers.set("X-Judge-Demo-Token", demoToken);
-      }
-      const res = await fetch(getDocumentContentUrl(documentId), {
-        headers,
-        credentials: "include",
-      });
-      if (res.ok) {
-        const blob = await res.blob();
-        objectUrl = URL.createObjectURL(blob);
-        setBlobUrl(objectUrl);
+      try {
+        const headers = new Headers();
+        const supabase = getSupabaseBrowserClient();
+        const token = supabase ? (await supabase.auth.getSession()).data.session?.access_token : null;
+        if (token) {
+          headers.set("Authorization", `Bearer ${token}`);
+        } else {
+          const demoToken = getDemoToken();
+          if (demoToken) headers.set("X-Judge-Demo-Token", demoToken);
+        }
+        const res = await fetch(getDocumentContentUrl(documentId), {
+          headers,
+          credentials: "include",
+        });
+        if (res.ok) {
+          const blob = await res.blob();
+          objectUrl = URL.createObjectURL(blob);
+          setBlobUrl(objectUrl);
+        }
+      } catch {
+        // Fallback to extracted text preview tab when binary preview is unreachable
       }
     };
     fetchProtectedBlob();
@@ -87,8 +91,9 @@ export default function DocumentReviewPage() {
   const handleReExtract = async () => {
     setSaving(true);
     try {
-      await apiFetch(`/api/v1/documents/${documentId}/extract`, { method: "POST" });
+      await apiFetch(`/api/v1/documents/${documentId}/extract`, { method: "POST", timeoutMs: 45000 });
       toast("Extraction refreshed. Confirm every field before readiness updates.", "success");
+      if (typeof window !== "undefined") window.dispatchEvent(new Event("wardrelay:mutated"));
       load();
     } catch (err) {
       toast(err instanceof Error ? err.message : "Extraction failed", "error");
@@ -119,6 +124,7 @@ export default function DocumentReviewPage() {
           : "Document flagged for human follow-up.",
         action === "confirm" ? "success" : "info"
       );
+      if (typeof window !== "undefined") window.dispatchEvent(new Event("wardrelay:mutated"));
       load();
     } catch (err) {
       toast(err instanceof Error ? err.message : "Failed to save review", "error");

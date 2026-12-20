@@ -56,6 +56,7 @@ export default function ApprovalsPage() {
         body: JSON.stringify({ action: "acknowledged" }),
       });
       toast(`Review acknowledged for ${caseCode}. Audit event recorded.`, "success");
+      if (typeof window !== "undefined") window.dispatchEvent(new Event("wardrelay:mutated"));
       load();
     } catch (err) {
       toast(err instanceof Error ? err.message : "Action failed", "error");
@@ -76,6 +77,7 @@ export default function ApprovalsPage() {
         body: JSON.stringify({ action: "returned", reason: returnReason.trim() }),
       });
       toast(`Returned ${caseCode} for administrative follow-up.`, "info");
+      if (typeof window !== "undefined") window.dispatchEvent(new Event("wardrelay:mutated"));
       setReturnTarget(null);
       setReturnReason("");
       load();

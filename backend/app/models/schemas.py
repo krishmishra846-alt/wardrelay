@@ -364,7 +364,9 @@ class CreateTaskRequest(BaseModel):
 
 class UpdateTaskRequest(BaseModel):
     status: Optional[TaskStatus] = None
+    expected_status: Optional[TaskStatus] = None
     priority: Optional[TaskPriority] = None
+    due_at: Optional[str] = None
     completion_note: Optional[str] = None
 
 

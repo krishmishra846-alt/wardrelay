@@ -549,9 +549,15 @@ class SupabaseStore:
         self.sb.table("case_checklist_items").insert(payload).execute()
 
     def update_checklist_item(self, hospital_id: str, item_id: str, updates: dict) -> CaseChecklistItem:
-        self.sb.table("case_checklist_items").update(updates).eq("id", item_id).eq(
-            "hospital_id", hospital_id
-        ).execute()
+        res = (
+            self.sb.table("case_checklist_items")
+            .update(updates)
+            .eq("id", item_id)
+            .eq("hospital_id", hospital_id)
+            .execute()
+        )
+        if res.data:
+            return _to_checklist_item(res.data[0])
         res = (
             self.sb.table("case_checklist_items")
             .select("*")
@@ -667,7 +673,15 @@ class SupabaseStore:
         return _to_task(res.data[0])
 
     def update_task(self, hospital_id: str, task_id: str, updates: dict) -> TaskItem:
-        self.sb.table("tasks").update(updates).eq("id", task_id).eq("hospital_id", hospital_id).execute()
+        res = (
+            self.sb.table("tasks")
+            .update(updates)
+            .eq("id", task_id)
+            .eq("hospital_id", hospital_id)
+            .execute()
+        )
+        if res.data:
+            return _to_task(res.data[0])
         return self.get_task(hospital_id, task_id)  # type: ignore
 
     # ---------- Review & Audit Events ----------
