@@ -1,5 +1,4 @@
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Dict
 from supabase import Client
@@ -188,12 +187,12 @@ def seed_demo_workspace(sb: Client, hospital_id: str, demo_session_id: str) -> N
                 }
             )
 
-    def _upload_one(item):
-        skey, raw = item
-        sb.storage.from_(BUCKET_NAME).upload(path=skey, file=raw, file_options={"content-type": "application/pdf"})
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(_upload_one, uploads))
+    for skey, raw in uploads:
+        sb.storage.from_(BUCKET_NAME).upload(
+            path=skey,
+            file=raw,
+            file_options={"content-type": "application/pdf"},
+        )
 
     sb.table("documents").insert(doc_rows).execute()
     if ext_rows:

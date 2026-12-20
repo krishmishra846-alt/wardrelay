@@ -1,8 +1,9 @@
 import hashlib
 from datetime import datetime, timezone
 from typing import Optional
+import httpx
 from fastapi import Cookie, Depends, Header, HTTPException, status
-from supabase import Client, create_client
+from supabase import Client, ClientOptions, create_client
 from app.core.config import get_settings
 from app.models.schemas import AuthIdentity, DepartmentName, Role, UserContext
 
@@ -32,7 +33,20 @@ def get_supabase_admin() -> Client:
             detail="Supabase backend configuration is missing.",
         )
     if _supabase_admin is None:
-        _supabase_admin = create_client(settings.supabase_url, settings.supabase_service_role_key)
+        http_client = httpx.Client(
+            http2=False,
+            timeout=httpx.Timeout(20.0, connect=10.0),
+            limits=httpx.Limits(
+                max_keepalive_connections=10,
+                max_connections=25,
+                keepalive_expiry=15.0,
+            ),
+        )
+        _supabase_admin = create_client(
+            settings.supabase_url,
+            settings.supabase_service_role_key,
+            options=ClientOptions(httpx_client=http_client),
+        )
     return _supabase_admin
 
 
