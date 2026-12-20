@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
@@ -51,6 +51,7 @@ export default function TasksPage() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busyTaskIds, setBusyTaskIds] = useState<Record<string, boolean>>({});
+  const inFlightTasksRef = useRef<Set<string>>(new Set());
   const [showCreate, setShowCreate] = useState(false);
   const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
 
@@ -94,6 +95,8 @@ export default function TasksPage() {
   }, [load, role]);
 
   const setTaskBusy = (taskId: string, busy: boolean) => {
+    if (busy) inFlightTasksRef.current.add(taskId);
+    else inFlightTasksRef.current.delete(taskId);
     setBusyTaskIds((prev) => {
       if (busy) return { ...prev, [taskId]: true };
       const copy = { ...prev };
@@ -103,7 +106,7 @@ export default function TasksPage() {
   };
 
   const handleStatusChange = async (task: TaskItem, nextStatus: TaskStatus) => {
-    if (busyTaskIds[task.id]) return;
+    if (inFlightTasksRef.current.has(task.id) || busyTaskIds[task.id]) return;
 
     const snapshot = tasks;
     setTaskBusy(task.id, true);
