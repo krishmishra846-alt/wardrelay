@@ -489,11 +489,16 @@ class SupabaseStore:
         return [_to_case(r) for r in (res.data or [])]
 
     def get_case(self, hospital_id: str, case_id_or_code: str) -> Optional[DischargeCase]:
+        try:
+            uuid.UUID(case_id_or_code)
+            col = "id"
+        except ValueError:
+            col = "case_code"
         res = (
             self.sb.table("discharge_cases")
             .select("*")
             .eq("hospital_id", hospital_id)
-            .or_(f"id.eq.{case_id_or_code},case_code.eq.{case_id_or_code}")
+            .eq(col, case_id_or_code)
             .limit(1)
             .execute()
         )
