@@ -1,11 +1,20 @@
+import secrets
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response as FastAPIResponse, UploadFile, status
 from fastapi.responses import Response
 
-from app.core.auth import get_authenticated_identity, get_current_user
+from app.core.auth import (
+    DEMO_COOKIE_NAME,
+    DEMO_ROLE_LABELS,
+    get_authenticated_identity,
+    get_current_user,
+    get_supabase_admin,
+    hash_demo_token,
+)
 from app.core.config import get_settings
 from app.core.permissions import (
     require_admin,
@@ -30,6 +39,7 @@ from app.models.schemas import (
     CreateInvitationRequest,
     CreateReviewEventRequest,
     CreateTaskRequest,
+    DemoRoleSwitchRequest,
     DepartmentName,
     DischargeCase,
     DocumentExtraction,
@@ -40,6 +50,7 @@ from app.models.schemas import (
     InvitationItem,
     OnboardingRequest,
     ReviewEvent,
+    Role,
     TaskItem,
     TaskStatus,
     UpdateChecklistRuleRequest,
@@ -50,9 +61,15 @@ from app.models.schemas import (
 from app.repositories.supabase_store import SupabaseStore, get_supabase_store, utc_now_iso
 from app.services.ai_extractor import AIConfigurationError, run_ai_assist, run_gemini_extraction
 from app.services.checklist_engine import evaluate_case_readiness
+from app.services.demo_seeder import (
+    cleanup_expired_demo_sessions,
+    clear_demo_business_data,
+    seed_demo_workspace,
+)
 from app.services.pdf_parser import compute_sha256, extract_pdf_pages, validate_magic_bytes
 
 router = APIRouter()
+_demo_rate_limit: dict[str, list[float]] = {}
 
 ALLOWED_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png"}
 ALLOWED_CONTENT_TYPES = {"application/pdf", "image/jpeg", "image/png"}
@@ -87,6 +104,152 @@ def _recompute_case(store: SupabaseStore, hospital_id: str, case_id: str) -> tup
     return case, updated_items
 
 
+# ---------- Judge Demo Session Lifecycle ----------
+@router.post("/judge-demo/sessions")
+def create_judge_demo_session(request: Request, response: FastAPIResponse):
+    client_ip = request.client.host if request.client else "unknown"
+    now_ts = time.time()
+    recent = [t for t in _demo_rate_limit.get(client_ip, []) if now_ts - t < 60.0]
+    if len(recent) >= 10:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many demo sessions created recently. Please wait a minute and retry.",
+        )
+    recent.append(now_ts)
+    _demo_rate_limit[client_ip] = recent
+
+    sb = get_supabase_admin()
+    cleanup_expired_demo_sessions(sb)
+
+    hosp_id = str(uuid.uuid4())
+    session_id = str(uuid.uuid4())
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hash_demo_token(raw_token)
+    expires_at = (datetime.now(timezone.utc) + timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    try:
+        sb.table("hospitals").insert(
+            {
+                "id": hosp_id,
+                "name": "Northside General (Demo)",
+                "slug": f"demo-{uuid.uuid4().hex[:8]}",
+                "organization_type": "General Hospital (Synthetic Demo)",
+                "location": "Demo Workspace",
+                "contact_email": "demo@wardrelay.local",
+                "timezone": "Asia/Kolkata",
+                "is_demo": True,
+            }
+        ).execute()
+
+        sb.table("demo_sessions").insert(
+            {
+                "id": session_id,
+                "hospital_id": hosp_id,
+                "session_token_hash": token_hash,
+                "current_role": Role.administrator.value,
+                "current_department": DepartmentName.coordination.value,
+                "revoked": False,
+                "expires_at": expires_at,
+            }
+        ).execute()
+
+        seed_demo_workspace(sb, hosp_id, session_id)
+    except Exception as exc:
+        try:
+            clear_demo_business_data(sb, hosp_id, session_id)
+            sb.table("hospitals").delete().eq("id", hosp_id).eq("is_demo", True).execute()
+        except Exception:
+            pass
+        raise HTTPException(status_code=500, detail=f"Failed to initialize demo workspace: {exc}")
+
+    is_https = request.url.scheme == "https" or "onrender.com" in str(request.base_url)
+    response.set_cookie(
+        key=DEMO_COOKIE_NAME,
+        value=raw_token,
+        httponly=True,
+        secure=is_https,
+        samesite="none" if is_https else "lax",
+        max_age=12 * 3600,
+        path="/",
+    )
+
+    return {
+        "session_id": session_id,
+        "hospital_id": hosp_id,
+        "hospital_name": "Northside General (Demo)",
+        "role": Role.administrator.value,
+        "department": DepartmentName.coordination.value,
+        "expires_at": expires_at,
+        "demo_token": raw_token,
+    }
+
+
+@router.get("/judge-demo/session")
+def get_judge_demo_session(identity: AuthIdentity = Depends(get_authenticated_identity)):
+    if not identity.is_demo:
+        raise HTTPException(status_code=403, detail="Not a judge demo session.")
+    return {
+        "active": True,
+        "session_id": identity.demo_session_id,
+        "hospital_id": identity.hospital_id,
+        "hospital_name": identity.hospital_name,
+        "role": identity.role.value if identity.role else "administrator",
+        "department": identity.department.value if identity.department else "Coordination",
+        "expires_at": identity.demo_expires_at,
+    }
+
+
+@router.post("/judge-demo/role")
+def switch_judge_demo_role(
+    payload: DemoRoleSwitchRequest,
+    user: UserContext = Depends(get_current_user),
+):
+    if not user.is_demo or not user.demo_session_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Role switching is strictly restricted to isolated Judge Demo sessions.",
+        )
+    sb = get_supabase_admin()
+    demo_name, dept = DEMO_ROLE_LABELS[payload.role]
+    sb.table("demo_sessions").update(
+        {
+            "current_role": payload.role.value,
+            "current_department": dept.value,
+            "last_seen_at": utc_now_iso(),
+        }
+    ).eq("id", user.demo_session_id).execute()
+    return {
+        "role": payload.role.value,
+        "department": dept.value,
+        "name": demo_name,
+    }
+
+
+@router.post("/judge-demo/reset")
+def reset_judge_demo_session(user: UserContext = Depends(get_current_user)):
+    if not user.is_demo or not user.demo_session_id:
+        raise HTTPException(status_code=403, detail="Reset is restricted to Judge Demo sessions.")
+    sb = get_supabase_admin()
+    clear_demo_business_data(sb, user.hospital_id, user.demo_session_id)
+    seed_demo_workspace(sb, user.hospital_id, user.demo_session_id)
+    return {"status": "reset", "message": "Current judge demo workspace restored to initial seed state."}
+
+
+@router.post("/judge-demo/exit")
+def exit_judge_demo_session(
+    response: FastAPIResponse,
+    user: UserContext = Depends(get_current_user),
+):
+    if not user.is_demo or not user.demo_session_id:
+        raise HTTPException(status_code=403, detail="Exit demo is restricted to Judge Demo sessions.")
+    sb = get_supabase_admin()
+    sb.table("demo_sessions").update({"revoked": True}).eq("id", user.demo_session_id).execute()
+    clear_demo_business_data(sb, user.hospital_id, user.demo_session_id)
+    sb.table("hospitals").delete().eq("id", user.hospital_id).eq("is_demo", True).execute()
+    response.delete_cookie(key=DEMO_COOKIE_NAME, path="/")
+    return {"status": "exited"}
+
+
 # ---------- Auth & Onboarding ----------
 @router.get("/me", response_model=AuthIdentity)
 def get_me(identity: AuthIdentity = Depends(get_authenticated_identity)):
@@ -98,6 +261,8 @@ def get_my_pending_invitations(
     identity: AuthIdentity = Depends(get_authenticated_identity),
     store: SupabaseStore = Depends(get_supabase_store),
 ):
+    if identity.is_demo:
+        return []
     return store.get_pending_invitations_for_email(identity.email)
 
 
@@ -107,6 +272,8 @@ def complete_onboarding(
     identity: AuthIdentity = Depends(get_authenticated_identity),
     store: SupabaseStore = Depends(get_supabase_store),
 ):
+    if identity.is_demo:
+        raise HTTPException(status_code=403, detail="Onboarding is disabled inside Judge Demo sessions.")
     try:
         return store.onboard_hospital(identity, payload)
     except ValueError as exc:
@@ -119,6 +286,8 @@ def accept_invitation(
     identity: AuthIdentity = Depends(get_authenticated_identity),
     store: SupabaseStore = Depends(get_supabase_store),
 ):
+    if identity.is_demo:
+        raise HTTPException(status_code=403, detail="Invitations cannot be accepted from a demo session.")
     try:
         return store.accept_invitation(token, identity)
     except ValueError as exc:
@@ -446,7 +615,11 @@ async def upload_case_document(
         proc_status = DocumentProcessingStatus.manual_review_required
 
     doc_id = str(uuid.uuid4())
-    storage_key = f"{user.hospital_id}/{case.id}/{uuid.uuid4().hex}{ext}"
+    storage_key = (
+        f"demo/{user.demo_session_id}/documents/{doc_id}{ext}"
+        if user.is_demo and user.demo_session_id
+        else f"{user.hospital_id}/{case.id}/{uuid.uuid4().hex}{ext}"
+    )
     store.upload_document_bytes(storage_key, raw, content_type)
     now = utc_now_iso()
 
@@ -557,7 +730,12 @@ def extract_document(
         raise HTTPException(status_code=404, detail="Case not found")
 
     try:
-        payload, model_used = run_gemini_extraction(doc.filename, case.case_code, doc.extracted_pages)
+        payload, model_used, is_mock = run_gemini_extraction(
+            doc.filename,
+            case.case_code,
+            doc.extracted_pages,
+            allow_demo_fallback=user.is_demo,
+        )
     except AIConfigurationError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     except Exception as exc:
@@ -589,7 +767,7 @@ def extract_document(
             "facility_name": payload.facility_name,
             "signature_marker": payload.signature_marker.value,
             "fields_json": [f.model_dump() for f in payload.fields],
-            "is_mock": False,
+            "is_mock": is_mock,
             "model_used": model_used,
             "human_reviewed": False,
             "updated_at": now,
@@ -617,7 +795,7 @@ def extract_document(
         summary=f"Extracted {doc.filename} as {payload.document_type.value} ({model_used})",
         case_id=case.id,
         case_code=case.case_code,
-        is_mock=False,
+        is_mock=is_mock,
     )
 
     _recompute_case(store, user.hospital_id, case.id)
@@ -1335,4 +1513,4 @@ def ai_assist(
         case = store.get_case(user.hospital_id, payload.case_id)
         if case:
             items = store.list_checklist_items(user.hospital_id, case.id)
-    return run_ai_assist(payload.prompt, case, items)
+    return run_ai_assist(payload.prompt, case, items, allow_demo_fallback=user.is_demo)

@@ -3,7 +3,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
-import { ApiError, apiFetch } from "@/lib/api/client";
+import { ApiError, apiFetch, clearDemoToken, getDemoToken } from "@/lib/api/client";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 import type { Role, UserContext } from "@/types/wardrelay";
 
@@ -22,6 +22,9 @@ interface AuthIdentityResponse {
   name: string;
   email_verified: boolean;
   onboarded: boolean;
+  is_demo: boolean;
+  demo_session_id: string | null;
+  demo_expires_at: string | null;
   hospital_id: string | null;
   hospital_name: string | null;
   role: Role | null;
@@ -38,14 +41,21 @@ interface ToastItem {
 interface AuthContextValue {
   role: Role;
   user: UserContext | null;
+  isDemoSession: boolean;
+  demoExpiresAt: string | null;
   authLoading: boolean;
   refreshSession: () => Promise<void>;
+  switchDemoRole: (nextRole: Role) => Promise<void>;
+  resetDemoSession: () => Promise<void>;
+  exitDemoSession: () => Promise<void>;
   signOut: () => Promise<void>;
   toast: (message: string, type?: "success" | "error" | "info") => void;
   copilotOpen: boolean;
   setCopilotOpen: (open: boolean) => void;
   copilotCaseCode: string | null;
   setCopilotCaseCode: (code: string | null) => void;
+  tourOpen: boolean;
+  setTourOpen: (open: boolean) => void;
 }
 
 const RoleContext = createContext<AuthContextValue | null>(null);
@@ -54,22 +64,30 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const [user, setUser] = useState<UserContext | null>(null);
+  const [isDemoSession, setIsDemoSession] = useState(false);
+  const [demoExpiresAt, setDemoExpiresAt] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [copilotCaseCode, setCopilotCaseCode] = useState<string | null>(null);
+  const [tourOpen, setTourOpen] = useState(false);
+
+  const toast = useCallback((message: string, type: "success" | "error" | "info" = "info") => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [...prev, { id, type, message }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4200);
+  }, []);
 
   const loadIdentity = useCallback(async () => {
     const supabase = getSupabaseBrowserClient();
-    if (!supabase) {
-      setUser(null);
-      setAuthLoading(false);
-      return;
-    }
+    const hasSupabaseSession = supabase ? Boolean((await supabase.auth.getSession()).data.session) : false;
+    const hasDemoToken = Boolean(getDemoToken()) || (typeof document !== "undefined" && document.cookie.includes("wardrelay_demo_active=1"));
 
-    const { data } = await supabase.auth.getSession();
-    if (!data.session) {
+    if (!hasSupabaseSession && !hasDemoToken) {
       setUser(null);
+      setIsDemoSession(false);
       setAuthLoading(false);
       if (pathname.startsWith("/app") || pathname.startsWith("/onboarding")) {
         router.replace("/login");
@@ -79,6 +97,8 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
 
     try {
       const me = await apiFetch<AuthIdentityResponse>("/api/v1/me");
+      setIsDemoSession(Boolean(me.is_demo));
+      setDemoExpiresAt(me.demo_expires_at || null);
       if (!me.onboarded || !me.hospital_id || !me.role || !me.department) {
         setUser(null);
         if (pathname.startsWith("/app")) {
@@ -97,7 +117,9 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
       }
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
+        clearDemoToken();
         setUser(null);
+        setIsDemoSession(false);
         if (pathname.startsWith("/app") || pathname.startsWith("/onboarding")) {
           router.replace("/login");
         }
@@ -114,36 +136,69 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
     return () => clearTimeout(t);
   }, [loadIdentity]);
 
+  const switchDemoRole = useCallback(
+    async (nextRole: Role) => {
+      await apiFetch("/api/v1/judge-demo/role", {
+        method: "POST",
+        body: JSON.stringify({ role: nextRole }),
+      });
+      await loadIdentity();
+      toast(`Switched demo role to ${ROLE_META[nextRole].label}`, "info");
+    },
+    [loadIdentity, toast]
+  );
+
+  const resetDemoSession = useCallback(async () => {
+    await apiFetch("/api/v1/judge-demo/reset", { method: "POST" });
+    toast("Demo workspace reset to initial synthetic seed state.", "success");
+    window.location.href = "/app/dashboard";
+  }, [toast]);
+
+  const exitDemoSession = useCallback(async () => {
+    try {
+      await apiFetch("/api/v1/judge-demo/exit", { method: "POST" });
+    } catch {
+      // ignore if already expired
+    }
+    clearDemoToken();
+    setUser(null);
+    setIsDemoSession(false);
+    router.replace("/judge-demo");
+  }, [router]);
+
   const signOut = useCallback(async () => {
+    if (isDemoSession) {
+      await exitDemoSession();
+      return;
+    }
     const supabase = getSupabaseBrowserClient();
     if (supabase) {
       await supabase.auth.signOut();
     }
     setUser(null);
     router.replace("/login");
-  }, [router]);
-
-  const toast = useCallback((message: string, type: "success" | "error" | "info" = "info") => {
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    setToasts((prev) => [...prev, { id, type, message }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4200);
-  }, []);
+  }, [isDemoSession, exitDemoSession, router]);
 
   return (
     <RoleContext.Provider
       value={{
         role: user?.role || "ward_coordinator",
         user,
+        isDemoSession,
+        demoExpiresAt,
         authLoading,
         refreshSession: loadIdentity,
+        switchDemoRole,
+        resetDemoSession,
+        exitDemoSession,
         signOut,
         toast,
         copilotOpen,
         setCopilotOpen,
         copilotCaseCode,
         setCopilotCaseCode,
+        tourOpen,
+        setTourOpen,
       }}
     >
       {children}

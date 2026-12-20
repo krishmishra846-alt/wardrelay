@@ -275,6 +275,9 @@ class AuthIdentity(BaseModel):
     name: str
     email_verified: bool
     onboarded: bool = False
+    is_demo: bool = False
+    demo_session_id: Optional[str] = None
+    demo_expires_at: Optional[str] = None
     hospital_id: Optional[str] = None
     hospital_name: Optional[str] = None
     role: Optional[Role] = None
@@ -291,6 +294,12 @@ class UserContext(BaseModel):
     hospital_id: str
     hospital_name: str
     designation: str = ""
+    is_demo: bool = False
+    demo_session_id: Optional[str] = None
+
+
+class DemoRoleSwitchRequest(BaseModel):
+    role: Role
 
 
 class OnboardingRequest(BaseModel):

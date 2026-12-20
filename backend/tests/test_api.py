@@ -134,3 +134,56 @@ def test_ai_assist_refuses_clinical_advice():
         assert res.json()["refused"] is True
     finally:
         app.dependency_overrides.clear()
+
+
+def test_real_user_cannot_call_demo_role_or_reset():
+    app.dependency_overrides[get_current_user] = lambda: UserContext(
+        user_id="u-real",
+        name="Real Admin",
+        email="admin@real.org",
+        role=Role.administrator,
+        department=DepartmentName.coordination,
+        hospital_id="hosp-real",
+        hospital_name="Real Hospital",
+        is_demo=False,
+    )
+    try:
+        r_role = client.post("/api/v1/judge-demo/role", json={"role": "nurse"})
+        assert r_role.status_code == 403
+        r_reset = client.post("/api/v1/judge-demo/reset")
+        assert r_reset.status_code == 403
+        r_exit = client.post("/api/v1/judge-demo/exit")
+        assert r_exit.status_code == 403
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_demo_session_cannot_onboard_real_hospital():
+    from app.core.auth import get_authenticated_identity
+    from app.models.schemas import AuthIdentity
+
+    app.dependency_overrides[get_authenticated_identity] = lambda: AuthIdentity(
+        user_id="demo-1",
+        email="judge@demo.wardrelay",
+        name="Demo Admin",
+        email_verified=True,
+        onboarded=True,
+        is_demo=True,
+        demo_session_id="ds-1",
+        hospital_id="hosp-demo-1",
+        hospital_name="Demo Hosp",
+        role=Role.administrator,
+        department=DepartmentName.coordination,
+    )
+    try:
+        r_onboard = client.post(
+            "/api/v1/onboarding",
+            json={
+                "hospital_name": "Attempt Real",
+                "contact_email": "x@y.com",
+                "admin_full_name": "Demo",
+            },
+        )
+        assert r_onboard.status_code == 403
+    finally:
+        app.dependency_overrides.clear()

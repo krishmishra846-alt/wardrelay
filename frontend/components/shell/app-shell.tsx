@@ -9,6 +9,7 @@ import {
   Bell,
   CheckSquare,
   ClipboardCheck,
+  Compass,
   FileText,
   FolderKanban,
   LayoutDashboard,
@@ -16,16 +17,20 @@ import {
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
+  RotateCcw,
   Search,
   Send,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   X,
 } from "lucide-react";
 import { ROLE_META, useRole } from "@/components/providers/role-provider";
+import { GuidedTour } from "@/components/demo/guided-tour";
+import { ConfirmModal } from "@/components/ui/primitives";
 import { apiFetch } from "@/lib/api/client";
-import type { DischargeCase } from "@/types/wardrelay";
+import type { DischargeCase, Role } from "@/types/wardrelay";
 
 const NAV_GROUPS = [
   {
@@ -71,18 +76,25 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const {
     role,
     user,
+    isDemoSession,
     authLoading,
+    switchDemoRole,
+    resetDemoSession,
+    exitDemoSession,
     signOut,
     toast,
     copilotOpen,
     setCopilotOpen,
     copilotCaseCode,
     setCopilotCaseCode,
+    tourOpen,
+    setTourOpen,
   } = useRole();
 
   const [collapsed, setCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifData, setNotifData] = useState<NotificationSummary["needs_attention"] | null>(null);
   const [casesList, setCasesList] = useState<DischargeCase[]>([]);
@@ -336,6 +348,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </div>
 
             <div className="flex items-center gap-2">
+              {isDemoSession && (
+                <button
+                  type="button"
+                  onClick={() => setTourOpen(!tourOpen)}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[#CFE5DF] bg-[#F0F8F5] hover:bg-[#E7F4F0] px-3 py-2 text-xs font-semibold text-[#105F5B] min-h-[40px]"
+                >
+                  <Compass className="h-3.5 w-3.5 text-[#147D78]" />
+                  <span className="hidden sm:inline">Guided Tour</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setCopilotOpen(true)}
@@ -432,7 +455,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 </button>
 
                 {profileMenuOpen && (
-                  <div className="absolute right-0 mt-2 w-60 rounded-2xl border border-[#E3ECE9] bg-white p-2 shadow-lg z-40">
+                  <div className="absolute right-0 mt-2 w-64 rounded-2xl border border-[#E3ECE9] bg-white p-2 shadow-lg z-40">
                     <div className="px-3 py-2 border-b border-[#E3ECE9]">
                       <div className="text-xs font-semibold text-[#192F36]">{user.name}</div>
                       <div className="text-[11px] text-[#718389] truncate">{user.email}</div>
@@ -440,6 +463,35 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                         {ROLE_META[role]?.label} • {user.hospital_name}
                       </div>
                     </div>
+
+                    {isDemoSession && (
+                      <div className="py-1.5 border-b border-[#E3ECE9]">
+                        <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#718389]">
+                          Switch Demo Role
+                        </div>
+                        {(Object.keys(ROLE_META) as Role[]).map((r) => (
+                          <button
+                            key={r}
+                            type="button"
+                            onClick={async () => {
+                              setProfileMenuOpen(false);
+                              await switchDemoRole(r);
+                            }}
+                            className={`w-full text-left rounded-xl px-3 py-1.5 text-xs flex items-center justify-between ${
+                              role === r
+                                ? "bg-[#E7F4F0] font-semibold text-[#105F5B]"
+                                : "text-[#192F36] hover:bg-[#F4F7F6]"
+                            }`}
+                          >
+                            <span>{ROLE_META[r].label}</span>
+                            <span className="text-[10px] text-[#718389]">
+                              {ROLE_META[r].department}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
                     <Link
                       href="/app/settings"
                       onClick={() => setProfileMenuOpen(false)}
@@ -448,17 +500,45 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       <Settings className="h-3.5 w-3.5 text-[#718389]" />
                       <span>Workspace & Profile Settings</span>
                     </Link>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setProfileMenuOpen(false);
-                        signOut();
-                      }}
-                      className="w-full flex items-center gap-2 rounded-xl px-3 py-2 text-xs text-red-700 hover:bg-red-50"
-                    >
-                      <LogOut className="h-3.5 w-3.5" />
-                      <span>Sign out</span>
-                    </button>
+
+                    {isDemoSession ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setProfileMenuOpen(false);
+                            setResetConfirmOpen(true);
+                          }}
+                          className="w-full flex items-center gap-2 rounded-xl px-3 py-2 text-xs text-[#192F36] hover:bg-[#F4F7F6]"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5 text-[#147D78]" />
+                          <span>Reset Demo</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setProfileMenuOpen(false);
+                            exitDemoSession();
+                          }}
+                          className="w-full flex items-center gap-2 rounded-xl px-3 py-2 text-xs text-red-700 hover:bg-red-50"
+                        >
+                          <LogOut className="h-3.5 w-3.5" />
+                          <span>Exit Demo</span>
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProfileMenuOpen(false);
+                          signOut();
+                        }}
+                        className="w-full flex items-center gap-2 rounded-xl px-3 py-2 text-xs text-red-700 hover:bg-red-50"
+                      >
+                        <LogOut className="h-3.5 w-3.5" />
+                        <span>Sign out</span>
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -466,17 +546,48 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </header>
 
-        {/* Administrative scope notice */}
-        <div className="border-b border-[#E3ECE9] bg-[#F0F8F5]/70 px-4 sm:px-6 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#105F5B]">
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-            <span>
-              Administrative discharge-readiness workflow. AI assists with metadata extraction only
-              and never authorizes clinical discharge.
-            </span>
+        {/* Persistent Judge Demo Banner OR Real Administrative Notice */}
+        {isDemoSession ? (
+          <div className="border-b border-amber-200 bg-amber-50/95 px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
+            <div className="flex items-center gap-2 font-medium">
+              <ShieldAlert className="h-4 w-4 text-amber-700 shrink-0" />
+              <span>
+                <strong>INTERACTIVE JUDGE DEMO — SYNTHETIC DATA — ISOLATED ENVIRONMENT</strong>
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="rounded-full border border-amber-300 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-amber-900">
+                Role: {ROLE_META[role]?.label}
+              </span>
+              <button
+                type="button"
+                onClick={() => setResetConfirmOpen(true)}
+                className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-white hover:bg-amber-100 px-2.5 py-0.5 text-[11px] font-semibold text-amber-900"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>Reset Demo</span>
+              </button>
+              <button
+                type="button"
+                onClick={exitDemoSession}
+                className="rounded-full bg-amber-900 hover:bg-amber-950 px-2.5 py-0.5 text-[11px] font-semibold text-white"
+              >
+                Exit Demo
+              </button>
+            </div>
           </div>
-          <span className="font-semibold">{user.hospital_name}</span>
-        </div>
+        ) : (
+          <div className="border-b border-[#E3ECE9] bg-[#F0F8F5]/70 px-4 sm:px-6 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#105F5B]">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                Administrative discharge-readiness workflow. AI assists with metadata extraction only
+                and never authorizes clinical discharge.
+              </span>
+            </div>
+            <span className="font-semibold">{user.hospital_name}</span>
+          </div>
+        )}
 
         <main key={pathname} className="flex-1 p-4 sm:p-6 max-w-[1400px] w-full mx-auto animate-page-enter">
           {children}
@@ -623,6 +734,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </aside>
         </div>
       )}
+      <GuidedTour />
+      <ConfirmModal
+        open={resetConfirmOpen}
+        title="Reset your Judge Demo workspace?"
+        description="This restores only your isolated demo session to its initial synthetic seed state and deletes any documents you uploaded. Other judges and real hospitals are unaffected."
+        confirmLabel="Reset Demo"
+        destructive
+        onCancel={() => setResetConfirmOpen(false)}
+        onConfirm={() => {
+          setResetConfirmOpen(false);
+          void resetDemoSession();
+        }}
+      />
     </div>
   );
 }

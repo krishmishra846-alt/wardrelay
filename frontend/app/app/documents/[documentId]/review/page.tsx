@@ -12,7 +12,7 @@ import {
   SkeletonBlock,
   StatusChip,
 } from "@/components/ui/primitives";
-import { apiFetch, getDocumentContentUrl } from "@/lib/api/client";
+import { apiFetch, getDemoToken, getDocumentContentUrl } from "@/lib/api/client";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 import type {
   CaseDocument,
@@ -59,11 +59,18 @@ export default function DocumentReviewPage() {
   useEffect(() => {
     let objectUrl: string | null = null;
     const fetchProtectedBlob = async () => {
+      const headers = new Headers();
       const supabase = getSupabaseBrowserClient();
       const token = supabase ? (await supabase.auth.getSession()).data.session?.access_token : null;
-      if (!token) return;
+      if (token) {
+        headers.set("Authorization", `Bearer ${token}`);
+      } else {
+        const demoToken = getDemoToken();
+        if (demoToken) headers.set("X-Judge-Demo-Token", demoToken);
+      }
       const res = await fetch(getDocumentContentUrl(documentId), {
-        headers: { Authorization: `Bearer ${token}` },
+        headers,
+        credentials: "include",
       });
       if (res.ok) {
         const blob = await res.blob();
@@ -167,6 +174,13 @@ export default function DocumentReviewPage() {
           </>
         }
       />
+
+      {ext?.is_mock && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
+          <strong>SIMULATED AI OUTPUT — DEMO MODE:</strong> Deterministic fallback extraction shown
+          because live Gemini extraction was unavailable.
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         {/* Left: Authenticated PDF / Image Preview */}

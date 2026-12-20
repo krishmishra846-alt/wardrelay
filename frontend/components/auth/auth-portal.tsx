@@ -483,6 +483,14 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
                   Create account
                 </button>
               </p>
+              <div className="mt-3 pt-3 border-t border-[#E3ECE9] text-center">
+                <Link
+                  href="/judge-demo"
+                  className="text-xs font-semibold text-[#105F5B] hover:text-[#147D78] hover:underline"
+                >
+                  Evaluating for hackathon? Launch Interactive Judge Demo →
+                </Link>
+              </div>
             </div>
           </div>
         </div>

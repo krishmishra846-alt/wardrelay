@@ -1,10 +1,26 @@
+import hashlib
+from datetime import datetime, timezone
 from typing import Optional
-from fastapi import Depends, Header, HTTPException, status
+from fastapi import Cookie, Depends, Header, HTTPException, status
 from supabase import Client, create_client
 from app.core.config import get_settings
 from app.models.schemas import AuthIdentity, DepartmentName, Role, UserContext
 
+DEMO_COOKIE_NAME = "wardrelay_demo_session"
 _supabase_admin: Optional[Client] = None
+
+DEMO_ROLE_LABELS = {
+    Role.administrator: ("Alex Morgan (Demo)", DepartmentName.coordination),
+    Role.ward_coordinator: ("Maya Patil (Demo)", DepartmentName.coordination),
+    Role.nurse: ("Ravi Shah (Demo)", DepartmentName.nursing),
+    Role.pharmacy: ("Ananya Khan (Demo)", DepartmentName.pharmacy),
+    Role.billing: ("Sneha Rao (Demo)", DepartmentName.billing),
+    Role.clinician: ("Dr. Vikram Nair (Demo)", DepartmentName.clinician),
+}
+
+
+def hash_demo_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
 def get_supabase_admin() -> Client:
@@ -22,90 +38,155 @@ def get_supabase_admin() -> Client:
 
 def get_authenticated_identity(
     authorization: Optional[str] = Header(default=None),
+    x_judge_demo_token: Optional[str] = Header(default=None),
+    wardrelay_demo_session: Optional[str] = Cookie(default=None),
 ) -> AuthIdentity:
-    """Verify Supabase JWT server-side and look up active hospital membership."""
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required. Provide a valid Bearer token.",
-        )
+    """Resolve either a real verified Supabase user OR a validated Judge Demo session.
 
-    token = authorization.removeprefix("Bearer ").strip()
-    if not token:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Empty authentication token.",
-        )
-
+    Strict isolation:
+    - Real Bearer tokens never authenticate against is_demo=true hospitals.
+    - Demo tokens never authenticate against is_demo=false real hospitals.
+    """
     sb = get_supabase_admin()
-    try:
-        user_resp = sb.auth.get_user(token)
-        sb_user = user_resp.user
-    except Exception:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired session token.",
+
+    # 1. Real Supabase JWT path
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization.removeprefix("Bearer ").strip()
+        if not token:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Empty authentication token.")
+
+        try:
+            user_resp = sb.auth.get_user(token)
+            sb_user = user_resp.user
+        except Exception:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired session token.")
+
+        if not sb_user or not sb_user.id:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid user session.")
+
+        email = sb_user.email or ""
+        email_verified = bool(
+            getattr(sb_user, "email_confirmed_at", None) or getattr(sb_user, "confirmed_at", None)
+        )
+        if not email_verified:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Email verification is required before accessing WardRelay.",
+            )
+
+        meta = sb_user.user_metadata or {}
+        display_name = (
+            meta.get("full_name")
+            or meta.get("name")
+            or (email.split("@")[0].replace(".", " ").title() if email else "Staff Member")
         )
 
-    if not sb_user or not sb_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid user session.",
+        mem_res = (
+            sb.table("memberships")
+            .select("*")
+            .eq("user_id", sb_user.id)
+            .eq("status", "active")
+            .limit(1)
+            .execute()
         )
+        if mem_res.data:
+            m = mem_res.data[0]
+            hosp_res = (
+                sb.table("hospitals")
+                .select("id, name, is_demo")
+                .eq("id", m["hospital_id"])
+                .eq("is_demo", False)
+                .limit(1)
+                .execute()
+            )
+            if hosp_res.data:
+                return AuthIdentity(
+                    user_id=sb_user.id,
+                    email=email,
+                    name=m.get("display_name") or display_name,
+                    email_verified=True,
+                    onboarded=True,
+                    is_demo=False,
+                    hospital_id=m["hospital_id"],
+                    hospital_name=hosp_res.data[0]["name"],
+                    role=Role(m["role"]),
+                    department=DepartmentName(m["department"]),
+                    designation=m.get("designation") or "",
+                )
 
-    email = sb_user.email or ""
-    email_verified = bool(getattr(sb_user, "email_confirmed_at", None) or getattr(sb_user, "confirmed_at", None))
-    if not email_verified:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Email verification is required before accessing WardRelay.",
-        )
-
-    meta = sb_user.user_metadata or {}
-    display_name = (
-        meta.get("full_name")
-        or meta.get("name")
-        or (email.split("@")[0].replace(".", " ").title() if email else "Staff Member")
-    )
-
-    mem_res = (
-        sb.table("memberships")
-        .select("*")
-        .eq("user_id", sb_user.id)
-        .eq("status", "active")
-        .limit(1)
-        .execute()
-    )
-    if mem_res.data:
-        m = mem_res.data[0]
-        hosp_res = sb.table("hospitals").select("id, name").eq("id", m["hospital_id"]).limit(1).execute()
-        hosp_name = hosp_res.data[0]["name"] if hosp_res.data else "Hospital Workspace"
         return AuthIdentity(
             user_id=sb_user.id,
             email=email,
-            name=m.get("display_name") or display_name,
+            name=display_name,
             email_verified=True,
-            onboarded=True,
-            hospital_id=m["hospital_id"],
-            hospital_name=hosp_name,
-            role=Role(m["role"]),
-            department=DepartmentName(m["department"]),
-            designation=m.get("designation") or "",
+            onboarded=False,
+            is_demo=False,
         )
 
-    return AuthIdentity(
-        user_id=sb_user.id,
-        email=email,
-        name=display_name,
-        email_verified=True,
-        onboarded=False,
+    # 2. Isolated Judge Demo session path (HttpOnly cookie or explicit header)
+    demo_token = wardrelay_demo_session or x_judge_demo_token
+    if demo_token:
+        token_hash = hash_demo_token(demo_token.strip())
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ds_res = (
+            sb.table("demo_sessions")
+            .select("*")
+            .eq("session_token_hash", token_hash)
+            .eq("revoked", False)
+            .gt("expires_at", now_iso)
+            .limit(1)
+            .execute()
+        )
+        if not ds_res.data:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Judge demo session expired or invalid.",
+            )
+        ds = ds_res.data[0]
+        hosp_res = (
+            sb.table("hospitals")
+            .select("id, name, is_demo")
+            .eq("id", ds["hospital_id"])
+            .eq("is_demo", True)
+            .limit(1)
+            .execute()
+        )
+        if not hosp_res.data:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid demo workspace binding.",
+            )
+
+        role = Role(ds["current_role"])
+        demo_name, default_dept = DEMO_ROLE_LABELS.get(role, ("Judge Demo User", DepartmentName.coordination))
+        dept = DepartmentName(ds.get("current_department") or default_dept.value)
+
+        return AuthIdentity(
+            user_id=f"demo-{ds['id']}",
+            email="judge@demo.wardrelay",
+            name=demo_name,
+            email_verified=True,
+            onboarded=True,
+            is_demo=True,
+            demo_session_id=ds["id"],
+            demo_expires_at=ds["expires_at"],
+            hospital_id=ds["hospital_id"],
+            hospital_name=hosp_res.data[0]["name"],
+            role=role,
+            department=dept,
+            designation="Interactive Judge Demo",
+        )
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Authentication required. Sign in or launch an interactive judge demo session.",
     )
 
 
 def get_current_user(
     identity: AuthIdentity = Depends(get_authenticated_identity),
 ) -> UserContext:
-    """Require both a verified Supabase session AND an active hospital membership."""
+    """Require either a verified onboarded hospital member OR a validated demo session."""
     if not identity.onboarded or not identity.hospital_id or not identity.role or not identity.department:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -120,4 +201,6 @@ def get_current_user(
         hospital_id=identity.hospital_id,
         hospital_name=identity.hospital_name or "Hospital Workspace",
         designation=identity.designation,
+        is_demo=identity.is_demo,
+        demo_session_id=identity.demo_session_id,
     )
