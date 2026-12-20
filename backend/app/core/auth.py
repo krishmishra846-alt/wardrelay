@@ -157,9 +157,9 @@ def get_authenticated_identity(
                 detail="Invalid demo workspace binding.",
             )
 
-        role = Role(ds["current_role"])
+        role = Role(ds["demo_role"])
         demo_name, default_dept = DEMO_ROLE_LABELS.get(role, ("Judge Demo User", DepartmentName.coordination))
-        dept = DepartmentName(ds.get("current_department") or default_dept.value)
+        dept = DepartmentName(ds.get("demo_department") or default_dept.value)
 
         return AuthIdentity(
             user_id=f"demo-{ds['id']}",

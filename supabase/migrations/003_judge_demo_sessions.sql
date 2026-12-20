@@ -7,10 +7,10 @@ CREATE TABLE IF NOT EXISTS demo_sessions (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     hospital_id UUID NOT NULL REFERENCES hospitals(id) ON DELETE CASCADE,
     session_token_hash TEXT UNIQUE NOT NULL,
-    current_role TEXT NOT NULL DEFAULT 'administrator' CHECK (
-        current_role IN ('administrator', 'ward_coordinator', 'nurse', 'pharmacy', 'billing', 'clinician')
+    demo_role TEXT NOT NULL DEFAULT 'administrator' CHECK (
+        demo_role IN ('administrator', 'ward_coordinator', 'nurse', 'pharmacy', 'billing', 'clinician')
     ),
-    current_department TEXT NOT NULL DEFAULT 'Coordination',
+    demo_department TEXT NOT NULL DEFAULT 'Coordination',
     revoked BOOLEAN NOT NULL DEFAULT false,
     expires_at TIMESTAMPTZ NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),

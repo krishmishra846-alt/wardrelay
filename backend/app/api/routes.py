@@ -146,8 +146,8 @@ def create_judge_demo_session(request: Request, response: FastAPIResponse):
                 "id": session_id,
                 "hospital_id": hosp_id,
                 "session_token_hash": token_hash,
-                "current_role": Role.administrator.value,
-                "current_department": DepartmentName.coordination.value,
+                "demo_role": Role.administrator.value,
+                "demo_department": DepartmentName.coordination.value,
                 "revoked": False,
                 "expires_at": expires_at,
             }
@@ -213,8 +213,8 @@ def switch_judge_demo_role(
     demo_name, dept = DEMO_ROLE_LABELS[payload.role]
     sb.table("demo_sessions").update(
         {
-            "current_role": payload.role.value,
-            "current_department": dept.value,
+            "demo_role": payload.role.value,
+            "demo_department": dept.value,
             "last_seen_at": utc_now_iso(),
         }
     ).eq("id", user.demo_session_id).execute()
