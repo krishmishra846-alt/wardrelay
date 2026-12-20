@@ -1,4 +1,5 @@
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Dict
 from supabase import Client
@@ -24,7 +25,6 @@ def _iso(offset_hours: int = 0) -> str:
 
 def clear_demo_business_data(sb: Client, hospital_id: str, demo_session_id: str) -> None:
     """Remove all business records and storage objects for a single demo workspace."""
-    # Remove storage objects under demo/{demo_session_id}/documents/
     docs_res = sb.table("documents").select("storage_key").eq("hospital_id", hospital_id).execute()
     keys = [r["storage_key"] for r in (docs_res.data or []) if r.get("storage_key")]
     if keys:
@@ -49,9 +49,13 @@ def clear_demo_business_data(sb: Client, hospital_id: str, demo_session_id: str)
 
 
 def seed_demo_workspace(sb: Client, hospital_id: str, demo_session_id: str) -> None:
-    """Populate an isolated demo hospital workspace with synthetic records."""
-    for dept in ("Documents", "Nursing", "Pharmacy", "Billing", "Coordination", "Clinician"):
-        sb.table("departments").insert({"hospital_id": hospital_id, "name": dept}).execute()
+    """Populate an isolated demo hospital workspace using batched inserts."""
+    sb.table("departments").insert(
+        [
+            {"hospital_id": hospital_id, "name": dept}
+            for dept in ("Documents", "Nursing", "Pharmacy", "Billing", "Coordination", "Clinician")
+        ]
+    ).execute()
 
     rule_ids: Dict[str, str] = {}
     rule_specs = [
@@ -62,10 +66,11 @@ def seed_demo_workspace(sb: Client, hospital_id: str, demo_session_id: str) -> N
         ("rule-bil", "Billing settlement marked", "Billing department confirms administrative settlement.", "billing_settlement", DocumentType.billing_clearance.value, DepartmentName.billing.value, 5),
         ("rule-crd", "Coordinator packet check", "Ward coordinator confirms packet completeness.", "packet_check", None, DepartmentName.coordination.value, 6),
     ]
+    rule_rows = []
     for key, title, desc, req_type, doc_type, dept, order in rule_specs:
         rid = str(uuid.uuid4())
         rule_ids[key] = rid
-        sb.table("checklist_rules").insert(
+        rule_rows.append(
             {
                 "id": rid,
                 "hospital_id": hospital_id,
@@ -79,7 +84,8 @@ def seed_demo_workspace(sb: Client, hospital_id: str, demo_session_id: str) -> N
                 "active": True,
                 "sort_order": order,
             }
-        ).execute()
+        )
+    sb.table("checklist_rules").insert(rule_rows).execute()
 
     case_specs = [
         ("WR-DEMO-001", "Aarav Mehta", "DEMO-P-001", "Ward B", "204", "ADM-DEMO-001", "Maya Patil", CaseStatus.blocked.value, DepartmentName.coordination.value, -4, -1),
@@ -89,12 +95,12 @@ def seed_demo_workspace(sb: Client, hospital_id: str, demo_session_id: str) -> N
         ("WR-DEMO-005", "Kabir Joshi", "DEMO-P-005", "Ward B", "209", "ADM-DEMO-005", "Maya Patil", CaseStatus.blocked.value, DepartmentName.billing.value, -18, -3),
         ("WR-DEMO-006", "Nila Das", "DEMO-P-006", "Ward C", "305", "ADM-DEMO-006", "Maya Patil", CaseStatus.review_acknowledged.value, DepartmentName.clinician.value, -24, -4),
     ]
-
     case_ids: Dict[str, str] = {}
+    case_rows = []
     for code, pname, pcode, ward, bed, adm_ref, coord, st, dept, ch, uh in case_specs:
         cid = str(uuid.uuid4())
         case_ids[code] = cid
-        sb.table("discharge_cases").insert(
+        case_rows.append(
             {
                 "id": cid,
                 "hospital_id": hospital_id,
@@ -110,98 +116,32 @@ def seed_demo_workspace(sb: Client, hospital_id: str, demo_session_id: str) -> N
                 "created_at": _iso(ch),
                 "updated_at": _iso(uh),
             }
-        ).execute()
+        )
+    sb.table("discharge_cases").insert(case_rows).execute()
 
-    # Upload 4 synthetic PDFs for WR-DEMO-001 under demo/{demo_session_id}/documents/
     c1_id = case_ids["WR-DEMO-001"]
     pdf_specs = [
-        (
-            "admission_record_demo.pdf",
-            "Admission Record (Synthetic)",
-            [
-                "Facility: Northside General (Demo)",
-                "Case Reference: WR-DEMO-001",
-                "Synthetic Patient: Aarav Mehta (DEMO-P-001)",
-                "Ward / Bed: Ward B / 204",
-                "Date: 22 Dec 2026",
-                "Signature: Verified - Intake Desk",
-            ],
-            DocumentType.admission_record,
-            DocumentProcessingStatus.reviewed,
-            True,
-            SignatureMarker.present,
-            0.93,
-        ),
-        (
-            "discharge_summary_demo.pdf",
-            "Discharge Summary Packet (Synthetic)",
-            [
-                "Facility: Northside General (Demo)",
-                "Case Reference: WR-DEMO-001",
-                "Synthetic Patient: Aarav Mehta (DEMO-P-001)",
-                "Date: 22 Dec 2026",
-                "Signature: Verified - Attending Desk",
-            ],
-            DocumentType.discharge_summary,
-            DocumentProcessingStatus.reviewed,
-            True,
-            SignatureMarker.present,
-            0.91,
-        ),
-        (
-            "nursing_clearance_demo.pdf",
-            "Nursing Clearance Form (Synthetic)",
-            [
-                "Facility: Northside General (Demo)",
-                "Case Reference: WR-DEMO-001",
-                "Department: Nursing",
-                "Status: Awaiting supervisor check",
-                "Date: 22 Dec 2026",
-                "Signature: Unclear - Demo signature block",
-            ],
-            DocumentType.nursing_clearance,
-            DocumentProcessingStatus.needs_review,
-            False,
-            SignatureMarker.unclear,
-            0.54,
-        ),
-        (
-            "billing_clearance_demo.pdf",
-            "Billing Settlement Sheet (Synthetic)",
-            [
-                "Facility: Northside General (Demo)",
-                "Case Reference: WR-DEMO-001",
-                "Department: Billing",
-                "Settlement Status: Marked Settled (Synthetic)",
-                "Date: 22 Dec 2026",
-                "Signature: Verified - Billing Desk",
-            ],
-            DocumentType.billing_clearance,
-            DocumentProcessingStatus.not_extracted,
-            False,
-            SignatureMarker.present,
-            0.90,
-        ),
+        ("admission_record_demo.pdf", "Admission Record (Synthetic)", ["Facility: Northside General (Demo)", "Case Reference: WR-DEMO-001", "Synthetic Patient: Aarav Mehta (DEMO-P-001)", "Ward / Bed: Ward B / 204", "Date: 22 Dec 2026", "Signature: Verified - Intake Desk"], DocumentType.admission_record, DocumentProcessingStatus.reviewed, True, SignatureMarker.present, 0.93),
+        ("discharge_summary_demo.pdf", "Discharge Summary Packet (Synthetic)", ["Facility: Northside General (Demo)", "Case Reference: WR-DEMO-001", "Synthetic Patient: Aarav Mehta (DEMO-P-001)", "Date: 22 Dec 2026", "Signature: Verified - Attending Desk"], DocumentType.discharge_summary, DocumentProcessingStatus.reviewed, True, SignatureMarker.present, 0.91),
+        ("nursing_clearance_demo.pdf", "Nursing Clearance Form (Synthetic)", ["Facility: Northside General (Demo)", "Case Reference: WR-DEMO-001", "Department: Nursing", "Status: Awaiting supervisor check", "Date: 22 Dec 2026", "Signature: Unclear - Demo signature block"], DocumentType.nursing_clearance, DocumentProcessingStatus.needs_review, False, SignatureMarker.unclear, 0.54),
+        ("billing_clearance_demo.pdf", "Billing Settlement Sheet (Synthetic)", ["Facility: Northside General (Demo)", "Case Reference: WR-DEMO-001", "Department: Billing", "Settlement Status: Marked Settled (Synthetic)", "Date: 22 Dec 2026", "Signature: Verified - Billing Desk"], DocumentType.billing_clearance, DocumentProcessingStatus.not_extracted, False, SignatureMarker.present, 0.90),
     ]
 
     doc_ids: Dict[str, str] = {}
+    doc_rows = []
+    ext_rows = []
+    uploads = []
+
     for fname, title, lines, dtype, pstatus, create_reviewed, sig_marker, sig_conf in pdf_specs:
         raw = build_synthetic_pdf(title, lines)
         pages, _ = extract_pdf_pages(raw)
         did = str(uuid.uuid4())
         doc_ids[fname] = did
         skey = f"demo/{demo_session_id}/documents/{did}.pdf"
-        sb.storage.from_(BUCKET_NAME).upload(
-            path=skey,
-            file=raw,
-            file_options={"content-type": "application/pdf"},
-        )
+        uploads.append((skey, raw))
+        ext_id = str(uuid.uuid4()) if pstatus != DocumentProcessingStatus.not_extracted else None
 
-        ext_id = None
-        if pstatus != DocumentProcessingStatus.not_extracted:
-            ext_id = str(uuid.uuid4())
-
-        sb.table("documents").insert(
+        doc_rows.append(
             {
                 "id": did,
                 "hospital_id": hospital_id,
@@ -221,10 +161,9 @@ def seed_demo_workspace(sb: Client, hospital_id: str, demo_session_id: str) -> N
                 "created_at": _iso(-2),
                 "updated_at": _iso(-1),
             }
-        ).execute()
-
+        )
         if ext_id:
-            sb.table("document_extractions").insert(
+            ext_rows.append(
                 {
                     "id": ext_id,
                     "hospital_id": hospital_id,
@@ -236,7 +175,7 @@ def seed_demo_workspace(sb: Client, hospital_id: str, demo_session_id: str) -> N
                     "facility_name": "Northside General (Demo)",
                     "signature_marker": sig_marker.value,
                     "fields_json": [
-                        {"key": "document_type", "label": "Document type", "value": dtype.value.replace("_", " ").title(), "confidence": 0.96, "page": 1, "snippet": f"Case Reference: WR-DEMO-001", "confirmed": create_reviewed, "flagged": False},
+                        {"key": "document_type", "label": "Document type", "value": dtype.value.replace("_", " ").title(), "confidence": 0.96, "page": 1, "snippet": "Case Reference: WR-DEMO-001", "confirmed": create_reviewed, "flagged": False},
                         {"key": "case_reference", "label": "Case reference", "value": "WR-DEMO-001", "confidence": 0.92, "page": 1, "snippet": "Case Reference: WR-DEMO-001", "confirmed": create_reviewed, "flagged": False},
                         {"key": "document_date", "label": "Document date", "value": "22 Dec 2026", "confidence": 0.88, "page": 1, "snippet": "Date: 22 Dec 2026", "confirmed": create_reviewed, "flagged": False},
                         {"key": "signature_detected", "label": "Signature detected", "value": ("Unclear - review" if sig_marker == SignatureMarker.unclear else "Verified"), "confidence": sig_conf, "page": 1, "snippet": ("Signature: Unclear - Demo signature block" if sig_marker == SignatureMarker.unclear else "Signature: Verified"), "confirmed": create_reviewed, "flagged": False},
@@ -247,56 +186,36 @@ def seed_demo_workspace(sb: Client, hospital_id: str, demo_session_id: str) -> N
                     "reviewed_by": "Maya Patil" if create_reviewed else None,
                     "reviewed_at": _iso(-1) if create_reviewed else None,
                 }
-            ).execute()
+            )
 
-    # Checklist items for all 6 cases
+    def _upload_one(item):
+        skey, raw = item
+        sb.storage.from_(BUCKET_NAME).upload(path=skey, file=raw, file_options={"content-type": "application/pdf"})
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(_upload_one, uploads))
+
+    sb.table("documents").insert(doc_rows).execute()
+    if ext_rows:
+        sb.table("document_extractions").insert(ext_rows).execute()
+
     status_matrices = {
-        "WR-DEMO-001": {
-            "rule-adm": ChecklistItemStatus.confirmed,
-            "rule-dis": ChecklistItemStatus.confirmed,
-            "rule-nur": ChecklistItemStatus.needs_confirmation,
-            "rule-pha": ChecklistItemStatus.confirmed,
-            "rule-bil": ChecklistItemStatus.blocked,
-            "rule-crd": ChecklistItemStatus.confirmed,
-        },
-        "WR-DEMO-002": {
-            "rule-adm": ChecklistItemStatus.confirmed,
-            "rule-dis": ChecklistItemStatus.confirmed,
-            "rule-nur": ChecklistItemStatus.confirmed,
-            "rule-pha": ChecklistItemStatus.needs_confirmation,
-            "rule-bil": ChecklistItemStatus.needs_confirmation,
-            "rule-crd": ChecklistItemStatus.not_found,
-        },
+        "WR-DEMO-001": {"rule-adm": ChecklistItemStatus.confirmed, "rule-dis": ChecklistItemStatus.confirmed, "rule-nur": ChecklistItemStatus.needs_confirmation, "rule-pha": ChecklistItemStatus.confirmed, "rule-bil": ChecklistItemStatus.blocked, "rule-crd": ChecklistItemStatus.confirmed},
+        "WR-DEMO-002": {"rule-adm": ChecklistItemStatus.confirmed, "rule-dis": ChecklistItemStatus.confirmed, "rule-nur": ChecklistItemStatus.confirmed, "rule-pha": ChecklistItemStatus.needs_confirmation, "rule-bil": ChecklistItemStatus.needs_confirmation, "rule-crd": ChecklistItemStatus.not_found},
         "WR-DEMO-003": {k: ChecklistItemStatus.confirmed for k in rule_ids},
-        "WR-DEMO-004": {
-            "rule-adm": ChecklistItemStatus.confirmed,
-            "rule-dis": ChecklistItemStatus.not_found,
-            "rule-nur": ChecklistItemStatus.not_found,
-            "rule-pha": ChecklistItemStatus.not_found,
-            "rule-bil": ChecklistItemStatus.not_found,
-            "rule-crd": ChecklistItemStatus.not_found,
-        },
-        "WR-DEMO-005": {
-            "rule-adm": ChecklistItemStatus.confirmed,
-            "rule-dis": ChecklistItemStatus.confirmed,
-            "rule-nur": ChecklistItemStatus.confirmed,
-            "rule-pha": ChecklistItemStatus.blocked,
-            "rule-bil": ChecklistItemStatus.blocked,
-            "rule-crd": ChecklistItemStatus.needs_confirmation,
-        },
+        "WR-DEMO-004": {"rule-adm": ChecklistItemStatus.confirmed, "rule-dis": ChecklistItemStatus.not_found, "rule-nur": ChecklistItemStatus.not_found, "rule-pha": ChecklistItemStatus.not_found, "rule-bil": ChecklistItemStatus.not_found, "rule-crd": ChecklistItemStatus.not_found},
+        "WR-DEMO-005": {"rule-adm": ChecklistItemStatus.confirmed, "rule-dis": ChecklistItemStatus.confirmed, "rule-nur": ChecklistItemStatus.confirmed, "rule-pha": ChecklistItemStatus.blocked, "rule-bil": ChecklistItemStatus.blocked, "rule-crd": ChecklistItemStatus.needs_confirmation},
         "WR-DEMO-006": {k: ChecklistItemStatus.confirmed for k in rule_ids},
     }
 
     chk_ids: Dict[str, str] = {}
+    chk_rows = []
     for code, cid in case_ids.items():
         for rkey, title, desc, req_type, doc_type, dept, _order in rule_specs:
             st = status_matrices[code][rkey]
             chk_id = str(uuid.uuid4())
             chk_ids[f"{code}:{rkey}"] = chk_id
-            ev_doc = None
-            ev_lbl = None
-            ev_page = None
-            ev_snip = None
+            ev_doc = ev_lbl = ev_page = ev_snip = None
             if code == "WR-DEMO-001":
                 if rkey == "rule-adm":
                     ev_doc, ev_lbl, ev_page, ev_snip = doc_ids["admission_record_demo.pdf"], "admission_record_demo.pdf", 1, "Case Reference: WR-DEMO-001"
@@ -307,7 +226,7 @@ def seed_demo_workspace(sb: Client, hospital_id: str, demo_session_id: str) -> N
                 elif rkey == "rule-bil":
                     ev_doc, ev_lbl, ev_page, ev_snip = doc_ids["billing_clearance_demo.pdf"], "billing_clearance_demo.pdf", 1, "Awaiting extraction & billing confirmation"
 
-            sb.table("case_checklist_items").insert(
+            chk_rows.append(
                 {
                     "id": chk_id,
                     "hospital_id": hospital_id,
@@ -328,9 +247,9 @@ def seed_demo_workspace(sb: Client, hospital_id: str, demo_session_id: str) -> N
                     "confirmed_at": _iso(-1) if st == ChecklistItemStatus.confirmed else None,
                     "blocker_reason": "Pending department confirmation" if st in (ChecklistItemStatus.blocked, ChecklistItemStatus.needs_confirmation) else None,
                 }
-            ).execute()
+            )
+    sb.table("case_checklist_items").insert(chk_rows).execute()
 
-    # 12 tasks across departments
     task_specs = [
         ("WR-DEMO-001", "Confirm nursing clearance signature", DepartmentName.nursing, "Ravi Shah", TaskPriority.high, TaskStatus.todo, True, "WR-DEMO-001:rule-nur"),
         ("WR-DEMO-001", "Verify billing settlement", DepartmentName.billing, "Sneha Rao", TaskPriority.urgent, TaskStatus.todo, True, "WR-DEMO-001:rule-bil"),
@@ -345,8 +264,8 @@ def seed_demo_workspace(sb: Client, hospital_id: str, demo_session_id: str) -> N
         ("WR-DEMO-004", "Collect ward nursing handoff sheet", DepartmentName.nursing, "Ravi Shah", TaskPriority.normal, TaskStatus.todo, False, "WR-DEMO-004:rule-nur"),
         ("WR-DEMO-001", "Admission record verified", DepartmentName.coordination, "Maya Patil", TaskPriority.low, TaskStatus.done, False, None),
     ]
-    for code, title, dept, owner, prio, st, overdue, chk_key in task_specs:
-        sb.table("tasks").insert(
+    sb.table("tasks").insert(
+        [
             {
                 "id": str(uuid.uuid4()),
                 "hospital_id": hospital_id,
@@ -363,7 +282,9 @@ def seed_demo_workspace(sb: Client, hospital_id: str, demo_session_id: str) -> N
                 "completed_by": owner if st == TaskStatus.done else None,
                 "completed_at": _iso(-1) if st == TaskStatus.done else None,
             }
-        ).execute()
+            for code, title, dept, owner, prio, st, overdue, chk_key in task_specs
+        ]
+    ).execute()
 
     sb.table("review_events").insert(
         {
@@ -378,14 +299,8 @@ def seed_demo_workspace(sb: Client, hospital_id: str, demo_session_id: str) -> N
         }
     ).execute()
 
-    for code, actor, arole, etype, summary, is_mock in [
-        ("WR-DEMO-001", "Maya Patil", "ward_coordinator", "document_uploaded", "Uploaded nursing_clearance_demo.pdf", False),
-        ("WR-DEMO-001", "WardRelay AI", "ai_extractor", "extraction_completed", "Extraction completed (SIMULATED AI OUTPUT — DEMO MODE)", True),
-        ("WR-DEMO-001", "Ravi Shah", "nurse", "checklist_confirmed", "Confirmed admission record", False),
-        ("WR-DEMO-001", "Alex Morgan", "administrator", "task_assigned", "Assigned Verify billing settlement to Billing", False),
-        ("WR-DEMO-006", "Dr. Vikram Nair", "clinician", "review_acknowledged", "Clinician review acknowledged for WR-DEMO-006", False),
-    ]:
-        sb.table("audit_events").insert(
+    sb.table("audit_events").insert(
+        [
             {
                 "id": str(uuid.uuid4()),
                 "hospital_id": hospital_id,
@@ -398,7 +313,15 @@ def seed_demo_workspace(sb: Client, hospital_id: str, demo_session_id: str) -> N
                 "summary": summary,
                 "is_mock": is_mock,
             }
-        ).execute()
+            for code, actor, arole, etype, summary, is_mock in [
+                ("WR-DEMO-001", "Maya Patil", "ward_coordinator", "document_uploaded", "Uploaded nursing_clearance_demo.pdf", False),
+                ("WR-DEMO-001", "WardRelay AI", "ai_extractor", "extraction_completed", "Extraction completed (SIMULATED AI OUTPUT — DEMO MODE)", True),
+                ("WR-DEMO-001", "Ravi Shah", "nurse", "checklist_confirmed", "Confirmed admission record", False),
+                ("WR-DEMO-001", "Alex Morgan", "administrator", "task_assigned", "Assigned Verify billing settlement to Billing", False),
+                ("WR-DEMO-006", "Dr. Vikram Nair", "clinician", "review_acknowledged", "Clinician review acknowledged for WR-DEMO-006", False),
+            ]
+        ]
+    ).execute()
 
 
 def cleanup_expired_demo_sessions(sb: Client) -> None:
@@ -408,7 +331,7 @@ def cleanup_expired_demo_sessions(sb: Client) -> None:
         sb.table("demo_sessions")
         .select("id, hospital_id, expires_at, revoked")
         .or_(f"revoked.eq.true,expires_at.lt.{now_iso}")
-        .limit(10)
+        .limit(5)
         .execute()
     )
     for row in res.data or []:
