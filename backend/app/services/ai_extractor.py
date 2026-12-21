@@ -381,30 +381,33 @@ def run_ai_assist(
     unverified_docs = [d for d in case_docs if d.processing_status.value != "reviewed"]
     pending_items = [i for i in checklist_items if i.status.value != "confirmed"]
 
+    def _demo_fallback_response() -> dict:
+        confirmed = [i for i in checklist_items if i.status.value == "confirmed"]
+        lines = [
+            f"SIMULATED AI OUTPUT — DEMO MODE ({case.case_code}, {case.ward} / {case.bed}):",
+            f"• Status: {case.status.value.replace('_', ' ').title()} ({len(confirmed)}/{len(checklist_items)} confirmed)",
+        ]
+        if readiness_explanation:
+            lines.append(f"• Readiness Engine: {readiness_explanation}")
+        if overdue_tasks:
+            lines.append(f"• Overdue Tasks ({len(overdue_tasks)}): {', '.join(t.title for t in overdue_tasks[:3])}")
+        if unverified_docs:
+            lines.append(f"• Documents Awaiting Review ({len(unverified_docs)}): {', '.join(d.filename for d in unverified_docs[:3])}")
+        for item in pending_items[:4]:
+            lines.append(f"• Pending: {item.title} [{item.owner_department.value}] ({item.status.value})")
+        return {
+            "reply": "\n".join(lines),
+            "refused": False,
+            "configured": True,
+            "is_mock": True,
+            "references": references,
+            "model_used": "SIMULATED AI OUTPUT — DEMO MODE",
+        }
+
     settings = get_settings()
     if not settings.gemini_configured:
         if allow_demo_fallback and case is not None:
-            confirmed = [i for i in checklist_items if i.status.value == "confirmed"]
-            lines = [
-                f"SIMULATED AI OUTPUT — DEMO MODE ({case.case_code}, {case.ward} / {case.bed}):",
-                f"• Status: {case.status.value.replace('_', ' ').title()} ({len(confirmed)}/{len(checklist_items)} confirmed)",
-            ]
-            if readiness_explanation:
-                lines.append(f"• Readiness Engine: {readiness_explanation}")
-            if overdue_tasks:
-                lines.append(f"• Overdue Tasks ({len(overdue_tasks)}): {', '.join(t.title for t in overdue_tasks[:3])}")
-            if unverified_docs:
-                lines.append(f"• Documents Awaiting Review ({len(unverified_docs)}): {', '.join(d.filename for d in unverified_docs[:3])}")
-            for item in pending_items[:4]:
-                lines.append(f"• Pending: {item.title} [{item.owner_department.value}] ({item.status.value})")
-            return {
-                "reply": "\n".join(lines),
-                "refused": False,
-                "configured": True,
-                "is_mock": True,
-                "references": references,
-                "model_used": "SIMULATED AI OUTPUT — DEMO MODE",
-            }
+            return _demo_fallback_response()
         return {
             "reply": "AI Copilot is not configured. Contact your workspace administrator.",
             "refused": False,
@@ -464,23 +467,28 @@ def run_ai_assist(
             for d in case_docs
         ],
     }
-    resp = client.models.generate_content(
-        model=settings.gemini_model,
-        contents=f"User question: {prompt}\n\nCase Administrative Context:\n{json.dumps(summary_context)}",
-        config=types.GenerateContentConfig(
-            system_instruction=(
-                "You are WardRelay Copilot, an administrative discharge-readiness assistant. "
-                "Ground your answer strictly in the provided persisted case facts (checklist items, open/overdue tasks, documents, and readiness explanation). "
-                "Clearly state what is persisted fact vs recommended administrative next step. "
-                "Never invent missing records, never give medical advice or clinical risk assessments, and never authorize discharge."
+    try:
+        resp = client.models.generate_content(
+            model=settings.gemini_model,
+            contents=f"User question: {prompt}\n\nCase Administrative Context:\n{json.dumps(summary_context)}",
+            config=types.GenerateContentConfig(
+                system_instruction=(
+                    "You are WardRelay Copilot, an administrative discharge-readiness assistant. "
+                    "Ground your answer strictly in the provided persisted case facts (checklist items, open/overdue tasks, documents, and readiness explanation). "
+                    "Clearly state what is persisted fact vs recommended administrative next step. "
+                    "Never invent missing records, never give medical advice or clinical risk assessments, and never authorize discharge."
+                ),
+                temperature=0.2,
             ),
-            temperature=0.2,
-        ),
-    )
-    return {
-        "reply": resp.text or "No administrative summary generated.",
-        "refused": False,
-        "configured": True,
-        "references": references,
-        "model_used": settings.gemini_model,
-    }
+        )
+        return {
+            "reply": resp.text or "No administrative summary generated.",
+            "refused": False,
+            "configured": True,
+            "references": references,
+            "model_used": settings.gemini_model,
+        }
+    except Exception:
+        if allow_demo_fallback:
+            return _demo_fallback_response()
+        raise
