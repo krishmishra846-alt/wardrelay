@@ -164,15 +164,35 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
 
   return (
     <div className="min-h-screen bg-[#F4F7F6] flex flex-col items-center justify-center p-4 sm:p-6">
+      <div className="w-full max-w-[960px] mb-3 flex items-center justify-between px-1">
+        <Link
+          href="/"
+          className="inline-flex items-center gap-1.5 text-xs font-medium text-[#718389] hover:text-[#147D78] transition-colors"
+        >
+          <span>← Back to WardRelay home</span>
+        </Link>
+        <div className="flex items-center gap-4 text-xs text-[#718389]">
+          <Link href="/product" className="hover:text-[#192F36] hidden sm:inline">
+            Product
+          </Link>
+          <Link href="/security" className="hover:text-[#192F36] hidden sm:inline">
+            Security
+          </Link>
+          <Link href="/judge-demo" className="font-medium text-[#147D78] hover:text-[#105F5B]">
+            Interactive Demo
+          </Link>
+        </div>
+      </div>
+
       <div className="relative w-full max-w-[960px] md:h-[620px] rounded-[28px] border border-[#E3ECE9] bg-white shadow-[0_20px_50px_rgba(15,98,95,0.08)] overflow-hidden">
         {/* Mobile mode switch */}
         <div className="flex md:hidden items-center justify-between px-5 py-3.5 bg-[#0F625F] text-white">
-          <div className="flex items-center gap-2 font-semibold text-sm">
+          <Link href="/" className="flex items-center gap-2 font-semibold text-sm hover:opacity-90">
             <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-white text-[#0F625F] font-bold">
               W
             </span>
             <span>WardRelay</span>
-          </div>
+          </Link>
           <div className="inline-flex rounded-full bg-white/15 p-0.5 text-xs">
             <button
               type="button"
@@ -518,12 +538,15 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
             style={{ background: "radial-gradient(circle at 35% 35%, #81E6D9, #105F5B 75%)" }}
           />
 
-          <div className={`relative z-10 flex items-center gap-2.5 ${isSignup ? "justify-end" : ""}`}>
+          <Link
+            href="/"
+            className={`relative z-10 flex items-center gap-2.5 hover:opacity-90 transition-opacity ${isSignup ? "justify-end" : ""}`}
+          >
             <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-white text-[#0F625F] font-bold text-sm">
               W
             </span>
             <span className="text-sm font-semibold tracking-wide">WardRelay</span>
-          </div>
+          </Link>
 
           <div className="relative z-10 my-auto">
             {isSignup ? (

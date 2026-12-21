@@ -257,7 +257,7 @@ export default function JudgeDemoPage() {
   return (
     <div className="min-h-screen bg-[#F4F7F6] flex flex-col justify-between p-4 sm:p-8">
       <header className="max-w-5xl w-full mx-auto flex items-center justify-between">
-        <div className="flex items-center gap-2.5">
+        <Link href="/" className="flex items-center gap-2.5 hover:opacity-90 transition-opacity">
           <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#147D78] text-white font-bold">
             W
           </span>
@@ -265,13 +265,21 @@ export default function JudgeDemoPage() {
             <div className="text-sm font-semibold text-[#192F36]">WardRelay AI</div>
             <div className="text-[11px] text-[#718389]">Interactive Judge Demo</div>
           </div>
-        </div>
-        <Link
-          href="/login"
-          className="rounded-xl border border-[#E3ECE9] bg-white hover:bg-[#F0F8F5] px-4 py-2 text-xs font-semibold text-[#192F36]"
-        >
-          Real Hospital Sign In
         </Link>
+        <div className="flex items-center gap-2.5">
+          <Link
+            href="/"
+            className="rounded-xl px-3 py-2 text-xs font-medium text-[#718389] hover:text-[#192F36]"
+          >
+            ← Back to home
+          </Link>
+          <Link
+            href="/login"
+            className="rounded-xl border border-[#E3ECE9] bg-white hover:bg-[#F0F8F5] px-4 py-2 text-xs font-semibold text-[#192F36]"
+          >
+            Real Hospital Sign In
+          </Link>
+        </div>
       </header>
 
       <main className="max-w-4xl w-full mx-auto my-10">
