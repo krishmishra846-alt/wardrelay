@@ -49,6 +49,7 @@ const NAV_GROUPS = [
   {
     label: "COORDINATION",
     items: [
+      { label: "My Work", href: "/app/my-work", icon: Compass },
       { label: "Tasks", href: "/app/tasks", icon: CheckSquare },
       { label: "Approvals", href: "/app/approvals", icon: ClipboardCheck },
     ],
@@ -56,6 +57,7 @@ const NAV_GROUPS = [
   {
     label: "INSIGHTS",
     items: [
+      { label: "Notifications", href: "/app/notifications", icon: Bell },
       { label: "Audit Log", href: "/app/audit", icon: Activity },
       { label: "Analytics", href: "/app/analytics", icon: BarChart3 },
     ],
@@ -778,6 +780,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                           You&apos;re all caught up.
                         </div>
                       )}
+                    </div>
+                    <div className="mt-2 border-t border-[#E3ECE9] pt-2">
+                      <Link
+                        href="/app/notifications"
+                        onClick={() => setNotifOpen(false)}
+                        className="block rounded-xl py-1.5 text-center text-xs font-medium text-[#147D78] hover:bg-[#F0F8F5]"
+                      >
+                        Open Notification Center →
+                      </Link>
                     </div>
                   </div>
                 )}

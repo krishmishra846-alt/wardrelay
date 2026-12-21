@@ -1012,3 +1012,147 @@ def test_dashboard_and_analytics_period_vs_snapshot_fixed_clock(monkeypatch):
         assert a_7d["cases_opened"] == 2
     finally:
         app.dependency_overrides.clear()
+
+
+def test_public_contact_validation_honeypot_and_persistence():
+    # Valid inquiry succeeds with reference ID
+    r_ok = client.post(
+        "/api/v1/public/contact",
+        json={
+            "name": "Dr. Ananya Verma",
+            "organization": "City General Hospital",
+            "email": "ananya@hospital.org",
+            "role_or_team": "Medical Operations",
+            "message": "Interested in evaluating WardRelay discharge readiness workflows.",
+            "website_honeypot": "",
+        },
+    )
+    assert r_ok.status_code == 201
+    body = r_ok.json()
+    assert body["status"] == "received"
+    assert body["reference_id"].startswith("WR-INQ-")
+
+    # Honeypot filled -> 400
+    r_bot = client.post(
+        "/api/v1/public/contact",
+        json={
+            "name": "Bot User",
+            "organization": "Spam Org",
+            "email": "bot@spam.org",
+            "message": "Automated spam message with enough length.",
+            "website_honeypot": "https://spam.example",
+        },
+    )
+    assert r_bot.status_code == 400
+
+    # Short message -> 422
+    r_invalid = client.post(
+        "/api/v1/public/contact",
+        json={
+            "name": "A",
+            "organization": "H",
+            "email": "bad-email",
+            "message": "short",
+        },
+    )
+    assert r_invalid.status_code == 422
+
+
+def test_my_work_and_notifications_scoping():
+    store = InMemoryTestStore()
+    store.cases = [
+        DischargeCase(
+            id="case-1",
+            hospital_id="hosp-a",
+            case_code="WR-101",
+            patient_display_name="Synthetic A",
+            patient_code="PAT-101",
+            ward="Ward 1",
+            bed="1A",
+            admission_reference="ADM-1",
+            assigned_coordinator="Coord A",
+            status=CaseStatus.ready_for_human_review,
+            created_at="2026-12-21T01:00:00Z",
+            updated_at="2026-12-21T02:00:00Z",
+        )
+    ]
+    store.tasks = [
+        TaskItem(
+            id="task-pharm",
+            hospital_id="hosp-a",
+            case_id="case-1",
+            title="Verify pharmacy clearance",
+            department=DepartmentName.pharmacy,
+            status=TaskStatus.todo,
+            priority=TaskPriority.urgent,
+            due_at="2020-01-01T00:00:00Z",
+            created_at="2026-12-21T01:00:00Z",
+            updated_at="2026-12-21T01:00:00Z",
+        ),
+        TaskItem(
+            id="task-bill",
+            hospital_id="hosp-a",
+            case_id="case-1",
+            title="Verify billing settlement",
+            department=DepartmentName.billing,
+            status=TaskStatus.todo,
+            priority=TaskPriority.normal,
+            created_at="2026-12-21T01:00:00Z",
+            updated_at="2026-12-21T01:00:00Z",
+        ),
+        TaskItem(
+            id="task-other-hosp",
+            hospital_id="hosp-b",
+            case_id="case-other",
+            title="Other hospital secret task",
+            department=DepartmentName.pharmacy,
+            status=TaskStatus.todo,
+            priority=TaskPriority.urgent,
+            due_at="2020-01-01T00:00:00Z",
+            created_at="2026-12-21T01:00:00Z",
+            updated_at="2026-12-21T01:00:00Z",
+        ),
+    ]
+
+    app.dependency_overrides[get_supabase_store] = lambda: store
+    app.dependency_overrides[get_current_user] = lambda: UserContext(
+        user_id="u-pharm",
+        name="Pharm Staff",
+        email="pharm@a.org",
+        role=Role.pharmacy,
+        department=DepartmentName.pharmacy,
+        hospital_id="hosp-a",
+        hospital_name="Hospital A",
+    )
+    try:
+        r_work = client.get("/api/v1/my-work")
+        assert r_work.status_code == 200
+        work = r_work.json()
+        assert work["user"]["department"] == "Pharmacy"
+        task_ids = [t["id"] for t in work["open_tasks"]]
+        assert "task-pharm" in task_ids
+        assert "task-bill" not in task_ids
+        assert "task-other-hosp" not in task_ids
+
+        r_notifs = client.get("/api/v1/notifications")
+        assert r_notifs.status_code == 200
+        notifs = r_notifs.json()
+        notif_ids = [n["id"] for n in notifs["items"]]
+        assert "task-overdue-task-pharm" in notif_ids
+        assert "case-ready-case-1" in notif_ids
+        assert "task-overdue-task-other-hosp" not in notif_ids
+
+        # Mark one notification read
+        r_read = client.post("/api/v1/notifications/task-overdue-task-pharm/read")
+        assert r_read.status_code == 200
+        r_unread = client.get("/api/v1/notifications?unread_only=true").json()
+        assert "task-overdue-task-pharm" not in [n["id"] for n in r_unread["items"]]
+
+        # Mark all read
+        r_all = client.post("/api/v1/notifications/read-all")
+        assert r_all.status_code == 200
+        r_unread_after = client.get("/api/v1/notifications?unread_only=true").json()
+        assert r_unread_after["unread_count"] == 0
+    finally:
+        app.dependency_overrides.clear()
+

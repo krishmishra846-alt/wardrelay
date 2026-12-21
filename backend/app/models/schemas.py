@@ -405,3 +405,13 @@ class UpdateMemberRoleRequest(BaseModel):
 class AIAssistRequest(BaseModel):
     case_id: Optional[str] = None
     prompt: str = Field(min_length=2, max_length=1000)
+
+
+class PublicContactRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    organization: str = Field(min_length=2, max_length=160)
+    email: str = Field(min_length=5, max_length=254, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    role_or_team: Optional[str] = Field(default=None, max_length=100)
+    message: str = Field(min_length=10, max_length=2000)
+    website_honeypot: Optional[str] = Field(default=None, max_length=120)
+

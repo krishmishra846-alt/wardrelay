@@ -53,6 +53,7 @@ from app.models.schemas import (
     HospitalProfileUpdateRequest,
     InvitationItem,
     OnboardingRequest,
+    PublicContactRequest,
     ReviewEvent,
     Role,
     TaskItem,
@@ -1900,3 +1901,345 @@ def ai_assist(
             status_code=502,
             detail=f"AI Copilot could not reach model provider: {exc}",
         )
+
+
+# ---------- My Work (Role-aware personal/department queue) ----------
+_ROLE_DEPARTMENT_MAP: dict[Role, Optional[DepartmentName]] = {
+    Role.nurse: DepartmentName.nursing,
+    Role.pharmacy: DepartmentName.pharmacy,
+    Role.billing: DepartmentName.billing,
+    Role.ward_coordinator: DepartmentName.coordination,
+    Role.clinician: DepartmentName.clinician,
+    Role.administrator: None,
+}
+
+
+@router.get("/my-work")
+def get_my_work(
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    target_dept = _ROLE_DEPARTMENT_MAP.get(user.role)
+    cases = store.list_cases(user.hospital_id)
+    case_by_id = {c.id: c for c in cases}
+    all_tasks = store.list_tasks(user.hospital_id)
+    now_iso = utc_now_iso()
+
+    open_tasks = []
+    for t in all_tasks:
+        if t.status == TaskStatus.done:
+            continue
+        assigned_to_user = (
+            (t.assigned_to and t.assigned_to == user.user_id)
+            or (t.assigned_to_name and t.assigned_to_name.lower() == user.name.lower())
+        )
+        in_dept = target_dept is None or t.department == target_dept
+        if assigned_to_user or in_dept:
+            c = case_by_id.get(t.case_id)
+            is_overdue = bool(t.due_at and t.due_at < now_iso)
+            open_tasks.append(
+                {
+                    "id": t.id,
+                    "case_id": t.case_id,
+                    "case_code": c.case_code if c else None,
+                    "patient_label": c.patient_display_name if c else None,
+                    "ward": c.ward if c else None,
+                    "title": t.title,
+                    "department": t.department.value,
+                    "status": t.status.value,
+                    "priority": t.priority.value,
+                    "assigned_to_name": t.assigned_to_name,
+                    "due_at": t.due_at,
+                    "is_overdue": is_overdue,
+                    "assigned_to_me": bool(assigned_to_user),
+                }
+            )
+
+    priority_rank = {"urgent": 0, "high": 1, "normal": 2}
+    open_tasks.sort(
+        key=lambda x: (
+            0 if x["is_overdue"] else 1,
+            priority_rank.get(x["priority"], 3),
+            x["due_at"] or "9999",
+        )
+    )
+
+    pending_confirmations = []
+    for c in cases:
+        if c.status == CaseStatus.review_acknowledged:
+            continue
+        items = store.list_checklist_items(user.hospital_id, c.id)
+        for item in items:
+            if item.status == ChecklistItemStatus.confirmed:
+                continue
+            if target_dept is not None and item.owner_department != target_dept:
+                continue
+            pending_confirmations.append(
+                {
+                    "id": item.id,
+                    "case_id": c.id,
+                    "case_code": c.case_code,
+                    "patient_label": c.patient_display_name,
+                    "ward": c.ward,
+                    "rule_title": item.title,
+                    "owner_department": item.owner_department.value,
+                    "status": item.status.value,
+                    "blocker_reason": item.blocker_reason,
+                    "evidence_document_id": item.evidence_document_id,
+                }
+            )
+
+    ready_for_review_cases = [
+        {
+            "id": c.id,
+            "case_code": c.case_code,
+            "patient_label": c.patient_display_name,
+            "ward": c.ward,
+            "updated_at": c.updated_at,
+        }
+        for c in cases
+        if c.status == CaseStatus.ready_for_human_review
+    ]
+
+    return {
+        "user": {
+            "user_id": user.user_id,
+            "name": user.name,
+            "role": user.role.value,
+            "department": target_dept.value if target_dept else "All Departments",
+            "is_demo": user.is_demo,
+        },
+        "counts": {
+            "open_tasks": len(open_tasks),
+            "overdue_tasks": sum(1 for t in open_tasks if t["is_overdue"]),
+            "pending_confirmations": len(pending_confirmations),
+            "ready_for_review": len(ready_for_review_cases),
+        },
+        "open_tasks": open_tasks[:30],
+        "pending_confirmations": pending_confirmations[:30],
+        "ready_for_review_cases": ready_for_review_cases[:20],
+    }
+
+
+# ---------- Notification Center ----------
+_notification_read_lock = threading.Lock()
+_notification_read_state: dict[str, set[str]] = {}
+
+
+def _notif_key(hospital_id: str, user_id: str) -> str:
+    return f"{hospital_id}:{user_id}"
+
+
+def _build_notifications(store: SupabaseStore, user: UserContext) -> List[dict]:
+    cases = store.list_cases(user.hospital_id)
+    case_by_id = {c.id: c for c in cases}
+    tasks = store.list_tasks(user.hospital_id)
+    docs = store.list_documents(user.hospital_id)
+    audits = store.list_audit_events(user.hospital_id)
+    now_iso = utc_now_iso()
+
+    with _notification_read_lock:
+        read_ids = set(_notification_read_state.get(_notif_key(user.hospital_id, user.user_id), set()))
+
+    items: List[dict] = []
+
+    for t in tasks:
+        if t.status == TaskStatus.done:
+            continue
+        c = case_by_id.get(t.case_id)
+        case_code = c.case_code if c else "Case"
+        if t.due_at and t.due_at < now_iso:
+            nid = f"task-overdue-{t.id}"
+            items.append(
+                {
+                    "id": nid,
+                    "type": "task_overdue",
+                    "severity": "critical",
+                    "title": f"Overdue task: {t.title}",
+                    "description": f"{case_code} • {t.department.value} • Assigned to {t.assigned_to_name or 'Unassigned'}",
+                    "href": "/app/tasks",
+                    "case_id": t.case_id,
+                    "created_at": t.due_at,
+                    "read": nid in read_ids,
+                }
+            )
+        elif t.priority.value in {"urgent", "high"}:
+            nid = f"task-priority-{t.id}"
+            items.append(
+                {
+                    "id": nid,
+                    "type": "task_urgent",
+                    "severity": "warning",
+                    "title": f"{t.priority.value.title()} priority task: {t.title}",
+                    "description": f"{case_code} • {t.department.value}",
+                    "href": "/app/tasks",
+                    "case_id": t.case_id,
+                    "created_at": t.updated_at or t.created_at,
+                    "read": nid in read_ids,
+                }
+            )
+
+    for d in docs:
+        if d.processing_status in {DocumentProcessingStatus.needs_manual_review, DocumentProcessingStatus.failed} or d.is_duplicate:
+            c = case_by_id.get(d.case_id)
+            case_code = c.case_code if c else "Case"
+            nid = f"doc-review-{d.id}"
+            reason = (
+                "Potential duplicate document"
+                if d.is_duplicate
+                else f"Status: {d.processing_status.value.replace('_', ' ')}"
+            )
+            items.append(
+                {
+                    "id": nid,
+                    "type": "document_review",
+                    "severity": "warning",
+                    "title": f"Document needs review: {d.filename}",
+                    "description": f"{case_code} • {reason}",
+                    "href": f"/app/documents/{d.id}/review",
+                    "case_id": d.case_id,
+                    "created_at": d.updated_at or d.created_at,
+                    "read": nid in read_ids,
+                }
+            )
+
+    for c in cases:
+        if c.status == CaseStatus.ready_for_human_review:
+            nid = f"case-ready-{c.id}"
+            items.append(
+                {
+                    "id": nid,
+                    "type": "ready_for_review",
+                    "severity": "info",
+                    "title": f"{c.case_code} is Ready for Human Review",
+                    "description": f"{c.patient_display_name} • {c.ward}",
+                    "href": "/app/approvals",
+                    "case_id": c.id,
+                    "created_at": c.updated_at,
+                    "read": nid in read_ids,
+                }
+            )
+
+    for ev in audits[:8]:
+        nid = f"audit-{ev.id}"
+        items.append(
+            {
+                "id": nid,
+                "type": "audit_activity",
+                "severity": "neutral",
+                "title": ev.summary,
+                "description": f"{ev.actor_name} ({ev.actor_role.replace('_', ' ')})",
+                "href": f"/app/cases/{ev.case_id}" if ev.case_id else "/app/audit",
+                "case_id": ev.case_id,
+                "created_at": ev.created_at,
+                "read": nid in read_ids,
+            }
+        )
+
+    items.sort(key=lambda x: x["created_at"] or "", reverse=True)
+    return items
+
+
+@router.get("/notifications")
+def list_notifications(
+    event_type: Optional[str] = Query(default=None),
+    unread_only: bool = Query(default=False),
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    all_items = _build_notifications(store, user)
+    unread_count = sum(1 for item in all_items if not item["read"])
+    filtered = all_items
+    if event_type and event_type != "all":
+        filtered = [i for i in filtered if i["type"] == event_type]
+    if unread_only:
+        filtered = [i for i in filtered if not i["read"]]
+    return {
+        "unread_count": unread_count,
+        "total_count": len(all_items),
+        "items": filtered,
+    }
+
+
+@router.post("/notifications/{notif_id}/read")
+def mark_notification_read(
+    notif_id: str,
+    user: UserContext = Depends(get_current_user),
+):
+    key = _notif_key(user.hospital_id, user.user_id)
+    with _notification_read_lock:
+        _notification_read_state.setdefault(key, set()).add(notif_id)
+    return {"status": "read", "id": notif_id}
+
+
+@router.post("/notifications/read-all")
+def mark_all_notifications_read(
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    all_items = _build_notifications(store, user)
+    key = _notif_key(user.hospital_id, user.user_id)
+    with _notification_read_lock:
+        _notification_read_state.setdefault(key, set()).update(item["id"] for item in all_items)
+    return {"status": "read_all", "count": len(all_items)}
+
+
+# ---------- Public Contact Submission ----------
+_contact_rate_lock = threading.Lock()
+_contact_rate_limit: dict[str, list[float]] = {}
+
+
+@router.post("/public/contact", status_code=status.HTTP_201_CREATED)
+def submit_public_contact(
+    payload: PublicContactRequest,
+    request: Request,
+):
+    if payload.website_honeypot and payload.website_honeypot.strip():
+        raise HTTPException(status_code=400, detail="Invalid form submission.")
+
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    with _contact_rate_lock:
+        recent = [ts for ts in _contact_rate_limit.get(client_ip, []) if now - ts < 600]
+        if len(recent) >= 5:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many contact submissions from this address. Please try again later.",
+            )
+        recent.append(now)
+        _contact_rate_limit[client_ip] = recent
+
+    ref_id = f"WR-INQ-{secrets.token_hex(4).upper()}"
+    record = {
+        "reference_id": ref_id,
+        "name": payload.name.strip(),
+        "organization": payload.organization.strip(),
+        "email": str(payload.email),
+        "role_or_team": payload.role_or_team.strip() if payload.role_or_team else None,
+        "message": payload.message.strip(),
+        "submitted_at": utc_now_iso(),
+    }
+
+    try:
+        storage_dir = Path(__file__).resolve().parents[2] / ".data"
+        storage_dir.mkdir(parents=True, exist_ok=True)
+        inquiry_file = storage_dir / "contact_inquiries.jsonl"
+        import json as _json
+
+        with inquiry_file.open("a", encoding="utf-8") as fh:
+            fh.write(_json.dumps(record) + "\n")
+    except Exception as exc:
+        logger.error("Failed to persist public contact inquiry: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Contact inquiry service could not store your request right now.",
+        )
+
+    logger.info("Recorded public contact inquiry %s from %s", ref_id, payload.organization.strip())
+    return {
+        "status": "received",
+        "reference_id": ref_id,
+        "submitted_at": record["submitted_at"],
+        "message": f"Your inquiry has been recorded under reference {ref_id}.",
+    }
+
