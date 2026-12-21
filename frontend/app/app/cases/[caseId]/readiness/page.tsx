@@ -15,12 +15,24 @@ import {
 import { apiFetch } from "@/lib/api/client";
 import type { CaseChecklistItem, CaseStatus } from "@/types/wardrelay";
 
+interface RecommendedTask {
+  case_id: string;
+  case_code: string;
+  checklist_item_id: string;
+  title: string;
+  department: string;
+  recommended_priority: string;
+  reason: string;
+}
+
 interface ReadinessPayload {
   case_id: string;
   case_code: string;
   status: CaseStatus;
   confirmed_count: number;
   total_required: number;
+  readiness_explanation?: string;
+  recommended_tasks?: RecommendedTask[];
   items: CaseChecklistItem[];
 }
 
@@ -239,13 +251,50 @@ export default function CaseReadinessPage() {
           Current outcome: {data.status.replace(/_/g, " ").toUpperCase()}
         </div>
         <p className="mt-1 text-xs text-[#192F36]">
-          {data.status === "ready_for_human_review"
-            ? "Every active administrative rule is human-confirmed. Proceed to the Human Review Queue for clinician acknowledgement."
-            : data.status === "review_acknowledged"
-            ? "Clinician review has been acknowledged for this packet."
-            : "When all configured requirements are human-confirmed, status moves to Ready for Human Review."}
+          {data.readiness_explanation ||
+            (data.status === "ready_for_human_review"
+              ? "Every active administrative rule is human-confirmed. Proceed to the Human Review Queue for clinician acknowledgement."
+              : data.status === "review_acknowledged"
+              ? "Clinician review has been acknowledged for this packet."
+              : "When all configured requirements are human-confirmed, status moves to Ready for Human Review.")}
         </p>
       </Card>
+
+      {data.recommended_tasks && data.recommended_tasks.length > 0 && (
+        <Card className="p-4 border-[#CFE5DF] bg-white space-y-2.5">
+          <div className="text-xs font-semibold uppercase tracking-wider text-[#105F5B]">
+            Recommended Next Department Tasks ({data.recommended_tasks.length})
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {data.recommended_tasks.map((rec) => {
+              const item = data.items.find((i) => i.id === rec.checklist_item_id);
+              return (
+                <div
+                  key={rec.checklist_item_id}
+                  className="flex items-center justify-between gap-3 rounded-xl border border-[#E3ECE9] bg-[#F4F7F6]/60 px-3.5 py-2.5 text-xs"
+                >
+                  <div>
+                    <div className="font-semibold text-[#192F36]">{rec.title}</div>
+                    <div className="text-[#73858A] mt-0.5">
+                      {rec.department} • Priority: {rec.recommended_priority} • {rec.reason}
+                    </div>
+                  </div>
+                  {item && (
+                    <button
+                      type="button"
+                      disabled={busyId === item.id}
+                      onClick={() => handleCreateTask(item)}
+                      className="rounded-lg bg-[#147D78] hover:bg-[#0F625F] px-3 py-1.5 text-xs font-semibold text-white shrink-0 disabled:opacity-60"
+                    >
+                      Create
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+      )}
     </div>
   );
 }

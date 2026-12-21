@@ -727,3 +727,154 @@ def test_demo_session_idempotency_replays_without_duplicate_workspace(monkeypatc
     assert b3["session_id"] != b1["session_id"]
     assert b3["hospital_id"] != b1["hospital_id"]
     assert len(created_hospitals) == 2
+
+
+def test_document_warnings_detect_conflicting_case_and_duplicate():
+    from app.services.ai_extractor import compute_document_warnings
+
+    now = utc_now_iso()
+    case = DischargeCase(
+        id="c1",
+        hospital_id="h1",
+        case_code="WR-1001",
+        patient_display_name="Test",
+        patient_code="P1",
+        ward="W1",
+        bed="1",
+        admission_reference="ADM-1",
+        assigned_coordinator="Coord",
+        status=CaseStatus.in_progress,
+        created_at=now,
+        updated_at=now,
+    )
+    doc = CaseDocument(
+        id="d1",
+        hospital_id="h1",
+        case_id="c1",
+        filename="report.pdf",
+        content_type="application/pdf",
+        size_bytes=200,
+        file_hash="hash-1",
+        storage_key="h1/c1/d1.pdf",
+        uploaded_by="Coord",
+        uploaded_by_role=Role.ward_coordinator,
+        processing_status=DocumentProcessingStatus.needs_review,
+        detected_type=DocumentType.investigation_report,
+        is_duplicate=True,
+        duplicate_of_filename="orig.pdf",
+        created_at=now,
+        updated_at=now,
+    )
+    ext = DocumentExtraction(
+        id="e1",
+        document_id="d1",
+        case_id="c1",
+        hospital_id="h1",
+        document_type=DocumentType.investigation_report,
+        case_reference="WR-9999",
+        document_date=None,
+        signature_marker=SignatureMarker.unclear,
+        fields=[
+            ExtractedField(
+                key="case_reference",
+                label="Case reference",
+                value="WR-9999",
+                confidence=0.55,
+                page=1,
+            )
+        ],
+        model_used="gemini",
+        created_at=now,
+        updated_at=now,
+    )
+    warnings = compute_document_warnings(doc, case, ext, [doc])
+    codes = {w["code"] for w in warnings}
+    assert {"duplicate_hash", "conflicting_case_reference", "missing_document_date", "low_confidence", "signature_check"} <= codes
+
+
+def test_readiness_explanation_and_duplicate_task_prevention():
+    store = _seed_store_with_case_and_task(hospital_id="hosp-a")
+    app.dependency_overrides[get_supabase_store] = lambda: store
+    app.dependency_overrides[get_current_user] = lambda: UserContext(
+        user_id="u-coord",
+        name="Coord A",
+        email="coord@a.org",
+        role=Role.ward_coordinator,
+        department=DepartmentName.coordination,
+        hospital_id="hosp-a",
+        hospital_name="Hospital A",
+    )
+    try:
+        r_ready = client.get("/api/v1/cases/case-1/readiness")
+        assert r_ready.status_code == 200
+        body = r_ready.json()
+        assert "Not ready for human review" in body["readiness_explanation"]
+        assert body["recommended_tasks"] == []  # open task-1 already linked to chk-1
+
+        # Creating a second open task for chk-1 must return 409 Conflict
+        r_dup = client.post(
+            "/api/v1/tasks",
+            json={
+                "case_id": "case-1",
+                "title": "Duplicate nursing task",
+                "department": "Nursing",
+                "priority": "high",
+                "checklist_item_id": "chk-1",
+            },
+        )
+        assert r_dup.status_code == 409
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_ai_assist_returns_structured_references(monkeypatch):
+    class _FakeSettings:
+        gemini_configured = False
+        gemini_api_key = ""
+        gemini_model = ""
+        supabase_configured = True
+        cors_origin_list = ["http://localhost:3000"]
+
+    monkeypatch.setattr("app.services.ai_extractor.get_settings", lambda: _FakeSettings())
+    store = _seed_store_with_case_and_task(hospital_id="hosp-demo-a")
+    app.dependency_overrides[get_supabase_store] = lambda: store
+    app.dependency_overrides[get_current_user] = lambda: UserContext(
+        user_id="demo-1",
+        name="Alex Morgan (Demo)",
+        email="judge@demo.wardrelay",
+        role=Role.administrator,
+        department=DepartmentName.coordination,
+        hospital_id="hosp-demo-a",
+        hospital_name="Demo",
+        is_demo=True,
+    )
+    try:
+        res = client.post("/api/v1/ai/assist", json={"case_id": "WR-DEMO-001", "prompt": "Why is this case blocked?"})
+        assert res.status_code == 200
+        data = res.json()
+        assert any(r["href"] == "/app/cases/WR-DEMO-001/readiness" for r in data["references"])
+        assert "Not ready for human review" in data["reply"]
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_analytics_summary_includes_department_completion():
+    store = _seed_store_with_case_and_task(hospital_id="hosp-a")
+    app.dependency_overrides[get_supabase_store] = lambda: store
+    app.dependency_overrides[get_current_user] = lambda: UserContext(
+        user_id="u-1",
+        name="Admin",
+        email="admin@a.org",
+        role=Role.administrator,
+        department=DepartmentName.coordination,
+        hospital_id="hosp-a",
+        hospital_name="Hospital A",
+    )
+    try:
+        res = client.get("/api/v1/analytics/summary?range_days=7d")
+        assert res.status_code == 200
+        body = res.json()
+        assert len(body["tasks_completed_by_department"]) == 4
+        assert len(body["cases_by_status"]) == 5
+    finally:
+        app.dependency_overrides.clear()

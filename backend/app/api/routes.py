@@ -62,8 +62,8 @@ from app.models.schemas import (
     UserContext,
 )
 from app.repositories.supabase_store import SupabaseStore, get_supabase_store, utc_now_iso
-from app.services.ai_extractor import AIConfigurationError, run_ai_assist, run_gemini_extraction
-from app.services.checklist_engine import evaluate_case_readiness
+from app.services.ai_extractor import AIConfigurationError, compute_document_warnings, run_ai_assist, run_gemini_extraction
+from app.services.checklist_engine import build_readiness_explanation, evaluate_case_readiness, recommend_missing_tasks
 from app.services.demo_seeder import (
     cleanup_expired_demo_sessions,
     clear_demo_business_data,
@@ -575,6 +575,11 @@ def get_dashboard_summary(
             "ready_for_human_review": ready_count,
             "overdue_tasks": len(overdue_tasks),
         },
+        "department_focus": {
+            "department": user.department.value,
+            "open_tasks": len([t for t in tasks if t.department == user.department and t.status != TaskStatus.done]),
+            "overdue_tasks": len([t for t in tasks if t.department == user.department and t.status != TaskStatus.done and t.overdue]),
+        },
         "activity_series": activity_series,
         "insight": insight_text,
         "needs_attention": {
@@ -715,13 +720,17 @@ def get_case_detail(
     case = store.get_case(user.hospital_id, case_id)
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
+    items = store.list_checklist_items(user.hospital_id, case.id)
+    tasks = store.list_tasks(user.hospital_id, case.id)
     return {
         "case": case,
         "documents": store.list_documents(user.hospital_id, case.id),
-        "checklist_items": store.list_checklist_items(user.hospital_id, case.id),
-        "tasks": store.list_tasks(user.hospital_id, case.id),
+        "checklist_items": items,
+        "tasks": tasks,
         "timeline": store.list_audit_events(user.hospital_id, case.id),
         "review_events": store.list_review_events(user.hospital_id, case.id),
+        "readiness_explanation": build_readiness_explanation(case.status, items, tasks),
+        "recommended_tasks": recommend_missing_tasks(case, items, tasks),
     }
 
 
@@ -851,7 +860,9 @@ def get_document_detail(
         raise HTTPException(status_code=404, detail="Document not found")
     ext = store.get_extraction_by_doc(user.hospital_id, doc.id)
     case = store.get_case(user.hospital_id, doc.case_id)
-    return {"document": doc, "extraction": ext, "case": case}
+    sibling_docs = store.list_documents(user.hospital_id, doc.case_id)
+    warnings = compute_document_warnings(doc, case, ext, sibling_docs)
+    return {"document": doc, "extraction": ext, "case": case, "warnings": warnings}
 
 
 @router.get("/documents/{document_id}/content")
@@ -1056,12 +1067,15 @@ def get_case_readiness(
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
     items = store.list_checklist_items(user.hospital_id, case.id)
+    tasks = store.list_tasks(user.hospital_id, case.id)
     return {
         "case_id": case.id,
         "case_code": case.case_code,
         "status": case.status,
         "confirmed_count": len([i for i in items if i.status == ChecklistItemStatus.confirmed]),
         "total_required": len([i for i in items if i.required]),
+        "readiness_explanation": build_readiness_explanation(case.status, items, tasks),
+        "recommended_tasks": recommend_missing_tasks(case, items, tasks),
         "items": items,
     }
 
@@ -1076,6 +1090,7 @@ def recheck_case_readiness(
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
     updated_case, items = _recompute_case(store, user.hospital_id, case.id)
+    tasks = store.list_tasks(user.hospital_id, updated_case.id)
     store.add_audit(
         hospital_id=user.hospital_id,
         actor_id=user.user_id,
@@ -1092,6 +1107,8 @@ def recheck_case_readiness(
         "status": updated_case.status,
         "confirmed_count": len([i for i in items if i.status == ChecklistItemStatus.confirmed]),
         "total_required": len([i for i in items if i.required]),
+        "readiness_explanation": build_readiness_explanation(updated_case.status, items, tasks),
+        "recommended_tasks": recommend_missing_tasks(updated_case, items, tasks),
         "items": items,
     }
 
@@ -1179,6 +1196,17 @@ def create_task(
     case = store.get_case(user.hospital_id, payload.case_id)
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
+
+    if payload.checklist_item_id:
+        existing_tasks = store.list_tasks(user.hospital_id, case.id)
+        if any(
+            t.checklist_item_id == payload.checklist_item_id and t.status != TaskStatus.done
+            for t in existing_tasks
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An open task already exists for this checklist requirement.",
+            )
 
     now = utc_now_iso()
     members = store.list_members(user.hospital_id)
@@ -1590,6 +1618,18 @@ def get_analytics_summary(
         "median_checklist_minutes": median_min,
         "open_blockers": len(open_blockers),
         "blockers_by_department": dept_blockers,
+        "tasks_completed_by_department": [
+            {
+                "department": dept.value,
+                "completed": len([t for t in tasks if t.department == dept and t.status == TaskStatus.done]),
+                "open": len([t for t in tasks if t.department == dept and t.status != TaskStatus.done]),
+            }
+            for dept in (DepartmentName.nursing, DepartmentName.pharmacy, DepartmentName.billing, DepartmentName.coordination)
+        ],
+        "cases_by_status": [
+            {"status": st.value, "count": len([c for c in cases if c.status == st])}
+            for st in CaseStatus
+        ],
         "movement_by_day": movement_by_day,
         "task_aging": [
             {"bucket": "Open", "count": len([t for t in tasks if t.status != TaskStatus.done and not t.overdue])},
@@ -1808,12 +1848,26 @@ def ai_assist(
 ):
     case = None
     items: List[CaseChecklistItem] = []
+    tasks: List[TaskItem] = []
+    docs: List[CaseDocument] = []
+    explanation: Optional[str] = None
     if payload.case_id:
         case = store.get_case(user.hospital_id, payload.case_id)
         if case:
             items = store.list_checklist_items(user.hospital_id, case.id)
+            tasks = store.list_tasks(user.hospital_id, case.id)
+            docs = store.list_documents(user.hospital_id, case.id)
+            explanation = build_readiness_explanation(case.status, items, tasks)
     try:
-        return run_ai_assist(payload.prompt, case, items, allow_demo_fallback=user.is_demo)
+        return run_ai_assist(
+            payload.prompt,
+            case,
+            items,
+            allow_demo_fallback=user.is_demo,
+            tasks=tasks,
+            documents=docs,
+            readiness_explanation=explanation,
+        )
     except Exception as exc:
         raise HTTPException(
             status_code=502,

@@ -38,6 +38,11 @@ interface DashboardSummary {
     ready_for_human_review: number;
     overdue_tasks: number;
   };
+  department_focus?: {
+    department: string;
+    open_tasks: number;
+    overdue_tasks: number;
+  };
   activity_series: { day: string; moved: number; blocked: number }[];
   insight: string;
   needs_attention: {
@@ -98,6 +103,9 @@ export default function DashboardPage() {
           </h1>
           <p className="text-xs text-[#718389] mt-0.5">
             {user?.hospital_name} | {data?.range_label || "Live workspace"}
+            {data?.department_focus
+              ? ` • ${data.department_focus.department}: ${data.department_focus.open_tasks} open task(s)`
+              : ""}
           </p>
           <div className="mt-3 inline-flex items-center gap-1 rounded-full bg-white border border-[#E3ECE9] p-1">
             {(

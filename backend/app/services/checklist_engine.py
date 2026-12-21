@@ -4,6 +4,8 @@ from app.models.schemas import (
     CaseDocument,
     CaseStatus,
     ChecklistItemStatus,
+    DepartmentName,
+    DischargeCase,
     DocumentExtraction,
     TaskItem,
     TaskStatus,
@@ -81,3 +83,88 @@ def evaluate_case_readiness(
         new_status = CaseStatus.pending
 
     return updated_items, new_status
+
+
+def build_readiness_explanation(
+    status: CaseStatus,
+    checklist_items: List[CaseChecklistItem],
+    tasks: List[TaskItem],
+) -> str:
+    """Deterministic human-readable explanation derived strictly from persisted checklist state."""
+    required_items = [i for i in checklist_items if i.required]
+    if not required_items:
+        return "No active required checklist rules are configured for this case."
+
+    if status == CaseStatus.review_acknowledged:
+        return "Clinician administrative review has been acknowledged for this discharge packet."
+
+    confirmed = [i for i in required_items if i.status == ChecklistItemStatus.confirmed]
+    if status == CaseStatus.ready_for_human_review or len(confirmed) == len(required_items):
+        return (
+            f"All {len(required_items)} required administrative item(s) are human-confirmed; "
+            "packet is Ready for Human Review."
+        )
+
+    reasons: List[str] = []
+    for item in required_items:
+        if item.status == ChecklistItemStatus.confirmed:
+            continue
+        dept = item.owner_department.value
+        if item.status == ChecklistItemStatus.blocked:
+            reasons.append(f"{item.title} ({dept}) is blocked")
+        elif item.status == ChecklistItemStatus.needs_confirmation:
+            reasons.append(f"{item.title} ({dept}) is awaiting human confirmation")
+        else:
+            reasons.append(f"{item.title} ({dept}) is missing")
+
+    if len(reasons) == 1:
+        summary = reasons[0]
+    elif len(reasons) == 2:
+        summary = f"{reasons[0]} and {reasons[1]}"
+    else:
+        summary = f"{', '.join(reasons[:2])}, and {len(reasons) - 2} more requirement(s)"
+
+    overdue_count = len([t for t in tasks if t.status != TaskStatus.done and t.overdue])
+    overdue_note = f" ({overdue_count} overdue task(s) open.)" if overdue_count else "."
+    return f"Not ready for human review because {summary}{overdue_note}"
+
+
+def recommend_missing_tasks(
+    case: DischargeCase,
+    checklist_items: List[CaseChecklistItem],
+    tasks: List[TaskItem],
+) -> List[dict]:
+    """Deterministically recommend department tasks for unconfirmed requirements without open linked tasks."""
+    open_item_ids = {t.checklist_item_id for t in tasks if t.checklist_item_id and t.status != TaskStatus.done}
+    recommendations: List[dict] = []
+    for item in checklist_items:
+        if not item.required or item.status == ChecklistItemStatus.confirmed:
+            continue
+        if item.id in open_item_ids:
+            continue
+        dept = (
+            DepartmentName.coordination.value
+            if item.owner_department == DepartmentName.documents
+            else item.owner_department.value
+        )
+        priority = "urgent" if item.status == ChecklistItemStatus.blocked else "high"
+        reason = (
+            item.blocker_reason
+            or (
+                "Document extracted; awaiting human verification."
+                if item.status == ChecklistItemStatus.needs_confirmation
+                else "Required administrative evidence is missing."
+            )
+        )
+        recommendations.append(
+            {
+                "case_id": case.id,
+                "case_code": case.case_code,
+                "checklist_item_id": item.id,
+                "title": f"Resolve: {item.title}",
+                "department": dept,
+                "recommended_priority": priority,
+                "reason": reason,
+            }
+        )
+    return recommendations

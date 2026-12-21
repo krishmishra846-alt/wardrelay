@@ -63,11 +63,20 @@ export interface ExtractedField {
   label: string;
   value: string | null;
   confidence: number;
+  confidence_source?: string;
+  extraction_status?: string;
   page: number;
   snippet: string | null;
   confirmed: boolean;
   flagged: boolean;
   corrected_by?: string | null;
+}
+
+export interface DocumentWarning {
+  code: string;
+  severity: "info" | "warning" | "critical";
+  title: string;
+  detail: string;
 }
 
 export interface DocumentExtraction {

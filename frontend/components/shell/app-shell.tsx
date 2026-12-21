@@ -102,7 +102,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [copilotPrompt, setCopilotPrompt] = useState("");
   const [copilotLoading, setCopilotLoading] = useState(false);
   const [copilotMessages, setCopilotMessages] = useState<
-    { role: "user" | "assistant"; text: string; refused?: boolean }[]
+    { role: "user" | "assistant"; text: string; refused?: boolean; references?: { label: string; href: string }[] }[]
   >([
     {
       role: "assistant",
@@ -161,6 +161,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         refused: boolean;
         configured: boolean;
         model_used: string;
+        references?: { label: string; href: string }[];
       }>("/api/v1/ai/assist", {
         method: "POST",
         body: JSON.stringify({
@@ -174,6 +175,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           role: "assistant",
           text: res.reply,
           refused: res.refused || !res.configured,
+          references: res.references,
         },
       ]);
     } catch (err) {
@@ -693,6 +695,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   }`}
                 >
                   <div>{m.text}</div>
+                  {m.references && m.references.length > 0 && (
+                    <div className="mt-2 pt-2 border-t border-[#E3ECE9] flex flex-wrap gap-1.5">
+                      {m.references.map((ref) => (
+                        <Link
+                          key={`${ref.href}-${ref.label}`}
+                          href={ref.href}
+                          onClick={() => setCopilotOpen(false)}
+                          className="rounded-md bg-white border border-[#E3ECE9] px-2 py-0.5 text-[10px] font-semibold text-[#147D78] hover:bg-[#E7F4F0]"
+                        >
+                          {ref.label}
+                        </Link>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ))}
               {copilotLoading && (
@@ -703,9 +719,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <div className="px-5 py-3 border-t border-[#E3ECE9] space-y-2.5 bg-white">
               <div className="flex flex-wrap gap-1.5">
                 {[
-                  "Summarize blockers",
-                  "Explain checklist status",
-                  "Show supporting evidence",
+                  "Why is this case blocked?",
+                  "Which tasks are overdue?",
+                  "What should the coordinator do next?",
                 ].map((q) => (
                   <button
                     key={q}

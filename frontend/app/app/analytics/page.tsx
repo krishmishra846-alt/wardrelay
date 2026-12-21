@@ -27,6 +27,8 @@ interface AnalyticsPayload {
   median_checklist_minutes: number | null;
   open_blockers: number;
   blockers_by_department: { department: string; blockers: number }[];
+  tasks_completed_by_department?: { department: string; completed: number; open: number }[];
+  cases_by_status?: { status: string; count: number }[];
   movement_by_day: { day: string; count: number }[];
 }
 
@@ -190,6 +192,50 @@ export default function AnalyticsPage() {
                   ))}
                 </div>
               </Card>
+
+              {data.tasks_completed_by_department && (
+                <Card className="lg:col-span-6 p-5">
+                  <h2 className="text-base font-semibold text-[#192F36]">
+                    Tasks completed by department
+                  </h2>
+                  <p className="text-xs text-[#718389] mb-4">
+                    Persisted task completion vs open workload
+                  </p>
+                  <div className="space-y-3">
+                    {data.tasks_completed_by_department.map((row) => (
+                      <div key={row.department} className="flex items-center justify-between text-xs">
+                        <span className="font-medium text-[#192F36]">{row.department}</span>
+                        <span className="text-[#718389]">
+                          <strong className="text-[#147D78]">{row.completed}</strong> done •{" "}
+                          <strong>{row.open}</strong> open
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </Card>
+              )}
+
+              {data.cases_by_status && (
+                <Card className="lg:col-span-6 p-5">
+                  <h2 className="text-base font-semibold text-[#192F36]">Cases by workflow status</h2>
+                  <p className="text-xs text-[#718389] mb-4">
+                    Current readiness distribution across active cases
+                  </p>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                    {data.cases_by_status.map((s) => (
+                      <div
+                        key={s.status}
+                        className="rounded-xl border border-[#E3ECE9] bg-[#F4F7F6]/60 px-3 py-2"
+                      >
+                        <div className="text-[11px] text-[#718389] capitalize">
+                          {s.status.replace(/_/g, " ")}
+                        </div>
+                        <div className="text-lg font-semibold text-[#192F36] mt-0.5">{s.count}</div>
+                      </div>
+                    ))}
+                  </div>
+                </Card>
+              )}
             </div>
           )}
         </>

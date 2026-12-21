@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { CheckCircle2, Flag, RefreshCw, ZoomIn, ZoomOut } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Flag, RefreshCw, Search, ZoomIn, ZoomOut } from "lucide-react";
 import { useRole } from "@/components/providers/role-provider";
 import {
   Breadcrumbs,
@@ -18,6 +18,7 @@ import type {
   CaseDocument,
   DischargeCase,
   DocumentExtraction,
+  DocumentWarning,
   ExtractedField,
 } from "@/types/wardrelay";
 
@@ -25,6 +26,35 @@ interface DocumentDetailPayload {
   document: CaseDocument;
   extraction: DocumentExtraction | null;
   case: DischargeCase | null;
+  warnings?: DocumentWarning[];
+}
+
+const DOC_TYPE_OPTIONS = [
+  { value: "admission_record", label: "Admission Record" },
+  { value: "discharge_summary", label: "Discharge Summary" },
+  { value: "nursing_clearance", label: "Nursing Clearance" },
+  { value: "pharmacy_clearance", label: "Pharmacy Clearance" },
+  { value: "billing_clearance", label: "Billing Clearance" },
+  { value: "investigation_report", label: "Investigation Report" },
+  { value: "other", label: "Other" },
+];
+
+function renderHighlightedText(text: string, snippet: string | null) {
+  if (!snippet || !text) return text;
+  const idx = text.toLowerCase().indexOf(snippet.toLowerCase());
+  if (idx === -1) return text;
+  const before = text.slice(0, idx);
+  const match = text.slice(idx, idx + snippet.length);
+  const after = text.slice(idx + snippet.length);
+  return (
+    <>
+      {before}
+      <mark className="rounded bg-amber-200/90 px-0.5 text-[#192F36] font-semibold">
+        {match}
+      </mark>
+      {after}
+    </>
+  );
 }
 
 export default function DocumentReviewPage() {
@@ -35,6 +65,8 @@ export default function DocumentReviewPage() {
 
   const [data, setData] = useState<DocumentDetailPayload | null>(null);
   const [fields, setFields] = useState<ExtractedField[]>([]);
+  const [selectedDocType, setSelectedDocType] = useState<string>("other");
+  const [activeEvidence, setActiveEvidence] = useState<{ page: number; snippet: string | null } | null>(null);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -46,6 +78,9 @@ export default function DocumentReviewPage() {
       .then((res) => {
         setData(res);
         setFields(res.extraction?.fields || []);
+        if (res.extraction?.document_type) {
+          setSelectedDocType(res.extraction.document_type);
+        }
       })
       .catch((err) => toast(err instanceof Error ? err.message : "Failed to load document", "error"))
       .finally(() => setLoading(false));
@@ -114,6 +149,7 @@ export default function DocumentReviewPage() {
       await apiFetch(`/api/v1/extractions/${data.extraction.id}/review`, {
         method: "PATCH",
         body: JSON.stringify({
+          document_type: selectedDocType,
           fields: updatedFields,
           action,
         }),
@@ -261,16 +297,27 @@ export default function DocumentReviewPage() {
             </div>
           ) : (
             <div className="h-[540px] overflow-y-auto space-y-3 rounded-xl border border-[#E3ECE9] bg-[#F4F7F6] p-4">
-              {doc.extracted_pages.map((p) => (
-                <div key={p.page} className="rounded-xl bg-white border border-[#E3ECE9] p-3">
-                  <div className="text-[11px] font-semibold text-[#147D78] mb-1">
-                    Page {p.page} / {doc.page_count}
+              {doc.extracted_pages.map((p) => {
+                const highlightSnippet =
+                  activeEvidence && activeEvidence.page === p.page ? activeEvidence.snippet : null;
+                return (
+                  <div
+                    key={p.page}
+                    className={`rounded-xl bg-white border p-3 ${
+                      highlightSnippet ? "border-amber-400 ring-1 ring-amber-200" : "border-[#E3ECE9]"
+                    }`}
+                  >
+                    <div className="text-[11px] font-semibold text-[#147D78] mb-1">
+                      Page {p.page} / {doc.page_count}
+                    </div>
+                    <pre className="whitespace-pre-wrap text-xs text-[#192F36] font-mono">
+                      {p.text
+                        ? renderHighlightedText(p.text, highlightSnippet)
+                        : "(No machine-readable text found on this page — manual review required)"}
+                    </pre>
                   </div>
-                  <pre className="whitespace-pre-wrap text-xs text-[#192F36] font-mono">
-                    {p.text || "(No machine-readable text found on this page — manual review required)"}
-                  </pre>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </Card>
@@ -291,6 +338,49 @@ export default function DocumentReviewPage() {
                 <StatusChip status={doc.processing_status} />
               )}
             </div>
+
+            {data.warnings && data.warnings.length > 0 && (
+              <div className="mb-4 space-y-2">
+                {data.warnings.map((w, i) => (
+                  <div
+                    key={`${w.code}-${i}`}
+                    className={`rounded-xl border px-3.5 py-2.5 text-xs flex items-start gap-2.5 ${
+                      w.severity === "critical"
+                        ? "border-red-200 bg-red-50 text-red-900"
+                        : w.severity === "warning"
+                        ? "border-amber-200 bg-amber-50 text-amber-900"
+                        : "border-sky-200 bg-sky-50 text-sky-900"
+                    }`}
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                    <div>
+                      <div className="font-semibold">{w.title}</div>
+                      <div className="opacity-90 mt-0.5">{w.detail}</div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {ext && (
+              <div className="mb-4">
+                <label htmlFor="doc-type-select" className="block text-xs font-medium text-[#718389] mb-1">
+                  Document category (editable before confirming)
+                </label>
+                <select
+                  id="doc-type-select"
+                  value={selectedDocType}
+                  onChange={(e) => setSelectedDocType(e.target.value)}
+                  className="w-full rounded-xl border border-[#E3ECE9] bg-white px-3 py-2 text-sm font-medium text-[#192F36]"
+                >
+                  {DOC_TYPE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             {!ext ? (
               <div className="rounded-xl border border-[#E3ECE9] bg-[#F4F7F6] p-6 text-center space-y-3">
@@ -331,7 +421,12 @@ export default function DocumentReviewPage() {
                             lowConfidence ? "bg-amber-100 text-amber-900" : "bg-[#E7F4F0] text-[#105F5B]"
                           }`}
                         >
-                          {pct}% {lowConfidence ? "• Low confidence" : ""}
+                          {pct}% • {field.confidence_source === "model_reported" ? "Model" : "Heuristic"}
+                          {field.extraction_status === "missing"
+                            ? " • Missing"
+                            : lowConfidence
+                            ? " • Low confidence"
+                            : ""}
                         </span>
                       </div>
 
@@ -348,11 +443,26 @@ export default function DocumentReviewPage() {
                         className="w-full rounded-lg border border-[#E3ECE9] bg-white px-3 py-1.5 text-sm font-medium text-[#192F36] focus:outline-none focus:ring-2 focus:ring-[#147D78]"
                       />
 
-                      <div className="mt-2 text-[11px] text-[#718389] flex items-start gap-1.5">
-                        <span className="font-semibold text-[#147D78] shrink-0">p.{field.page}:</span>
-                        <span className="italic">
-                          {field.snippet || "No verbatim snippet matched; verify in preview."}
-                        </span>
+                      <div className="mt-2 text-[11px] text-[#718389] flex items-start justify-between gap-2">
+                        <div className="flex items-start gap-1.5">
+                          <span className="font-semibold text-[#147D78] shrink-0">p.{field.page}:</span>
+                          <span className="italic">
+                            {field.snippet || "No verbatim snippet matched; verify in preview."}
+                          </span>
+                        </div>
+                        {field.snippet && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveEvidence({ page: field.page, snippet: field.snippet });
+                              setPreviewMode("text");
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-[#E3ECE9] bg-[#F4F7F6] hover:bg-[#E7F4F0] px-2 py-0.5 text-[10px] font-semibold text-[#105F5B] shrink-0"
+                          >
+                            <Search className="h-2.5 w-2.5" />
+                            <span>Highlight p.{field.page}</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   );

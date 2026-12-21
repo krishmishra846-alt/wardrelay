@@ -55,6 +55,7 @@ class DocumentType(str, Enum):
     nursing_clearance = "nursing_clearance"
     pharmacy_clearance = "pharmacy_clearance"
     billing_clearance = "billing_clearance"
+    investigation_report = "investigation_report"
     other = "other"
 
 
@@ -77,6 +78,8 @@ class ExtractedField(BaseModel):
     label: str
     value: Optional[str] = None
     confidence: float = Field(ge=0.0, le=1.0)
+    confidence_source: str = "heuristic"
+    extraction_status: str = "extracted"
     page: int = Field(ge=1, default=1)
     snippet: Optional[str] = None
     confirmed: bool = False
