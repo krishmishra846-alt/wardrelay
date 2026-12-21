@@ -87,12 +87,12 @@ def seed_demo_workspace(sb: Client, hospital_id: str, demo_session_id: str) -> N
     sb.table("checklist_rules").insert(rule_rows).execute()
 
     case_specs = [
-        ("WR-DEMO-001", "Aarav Mehta", "DEMO-P-001", "Ward B", "204", "ADM-DEMO-001", "Maya Patil", CaseStatus.blocked.value, DepartmentName.coordination.value, -4, -1),
-        ("WR-DEMO-002", "Diya Kulkarni", "DEMO-P-002", "Ward A", "108", "ADM-DEMO-002", "Ravi Shah", CaseStatus.in_progress.value, DepartmentName.nursing.value, -6, -2),
-        ("WR-DEMO-003", "Ishaan Rao", "DEMO-P-003", "Ward C", "301", "ADM-DEMO-003", "Ananya Khan", CaseStatus.ready_for_human_review.value, DepartmentName.clinician.value, -10, -2),
-        ("WR-DEMO-004", "Mira Deshmukh", "DEMO-P-004", "Ward A", "112", "ADM-DEMO-004", "Sneha Rao", CaseStatus.pending.value, DepartmentName.coordination.value, -3, -3),
-        ("WR-DEMO-005", "Kabir Joshi", "DEMO-P-005", "Ward B", "209", "ADM-DEMO-005", "Maya Patil", CaseStatus.blocked.value, DepartmentName.billing.value, -18, -3),
-        ("WR-DEMO-006", "Nila Das", "DEMO-P-006", "Ward C", "305", "ADM-DEMO-006", "Maya Patil", CaseStatus.review_acknowledged.value, DepartmentName.clinician.value, -24, -4),
+        ("WR-DEMO-001", "Aarav Mehta", "DEMO-P-001", "Ward B", "204", "ADM-DEMO-001", "Maya Patil", CaseStatus.blocked.value, DepartmentName.coordination.value, -2, -1),
+        ("WR-DEMO-002", "Diya Kulkarni", "DEMO-P-002", "Ward A", "108", "ADM-DEMO-002", "Ravi Shah", CaseStatus.in_progress.value, DepartmentName.nursing.value, -54, -2),
+        ("WR-DEMO-003", "Ishaan Rao", "DEMO-P-003", "Ward C", "301", "ADM-DEMO-003", "Ananya Khan", CaseStatus.ready_for_human_review.value, DepartmentName.clinician.value, -100, -3),
+        ("WR-DEMO-004", "Mira Deshmukh", "DEMO-P-004", "Ward A", "112", "ADM-DEMO-004", "Sneha Rao", CaseStatus.pending.value, DepartmentName.coordination.value, -1, -1),
+        ("WR-DEMO-005", "Kabir Joshi", "DEMO-P-005", "Ward B", "209", "ADM-DEMO-005", "Maya Patil", CaseStatus.blocked.value, DepartmentName.billing.value, -290, -26),
+        ("WR-DEMO-006", "Nila Das", "DEMO-P-006", "Ward C", "305", "ADM-DEMO-006", "Maya Patil", CaseStatus.review_acknowledged.value, DepartmentName.clinician.value, -840, -120),
     ]
     case_ids: Dict[str, str] = {}
     case_rows = []
@@ -250,18 +250,18 @@ def seed_demo_workspace(sb: Client, hospital_id: str, demo_session_id: str) -> N
     sb.table("case_checklist_items").insert(chk_rows).execute()
 
     task_specs = [
-        ("WR-DEMO-001", "Confirm nursing clearance signature", DepartmentName.nursing, "Ravi Shah", TaskPriority.high, TaskStatus.todo, True, "WR-DEMO-001:rule-nur"),
-        ("WR-DEMO-001", "Verify billing settlement", DepartmentName.billing, "Sneha Rao", TaskPriority.urgent, TaskStatus.todo, True, "WR-DEMO-001:rule-bil"),
-        ("WR-DEMO-002", "Review pharmacy return slip", DepartmentName.pharmacy, "Ananya Khan", TaskPriority.normal, TaskStatus.in_progress, False, "WR-DEMO-002:rule-pha"),
-        ("WR-DEMO-002", "Confirm billing ledger closure", DepartmentName.billing, "Sneha Rao", TaskPriority.normal, TaskStatus.todo, False, "WR-DEMO-002:rule-bil"),
-        ("WR-DEMO-004", "Assign coordinator packet check", DepartmentName.coordination, "Maya Patil", TaskPriority.normal, TaskStatus.in_progress, False, "WR-DEMO-004:rule-crd"),
-        ("WR-DEMO-003", "Admission document checked", DepartmentName.nursing, "Ravi Shah", TaskPriority.normal, TaskStatus.done, False, None),
-        ("WR-DEMO-005", "Pharmacy attestation follow-up", DepartmentName.pharmacy, "Ananya Khan", TaskPriority.high, TaskStatus.todo, True, "WR-DEMO-005:rule-pha"),
-        ("WR-DEMO-005", "Resolve insurance co-pay receipt", DepartmentName.billing, "Sneha Rao", TaskPriority.high, TaskStatus.in_progress, False, "WR-DEMO-005:rule-bil"),
-        ("WR-DEMO-003", "Pharmacy clearance completed", DepartmentName.pharmacy, "Ananya Khan", TaskPriority.normal, TaskStatus.done, False, None),
-        ("WR-DEMO-006", "Re-verify coordinator packet notes", DepartmentName.coordination, "Maya Patil", TaskPriority.normal, TaskStatus.done, False, None),
-        ("WR-DEMO-004", "Collect ward nursing handoff sheet", DepartmentName.nursing, "Ravi Shah", TaskPriority.normal, TaskStatus.todo, False, "WR-DEMO-004:rule-nur"),
-        ("WR-DEMO-001", "Admission record verified", DepartmentName.coordination, "Maya Patil", TaskPriority.low, TaskStatus.done, False, None),
+        ("WR-DEMO-001", "Confirm nursing clearance signature", DepartmentName.nursing, "Ravi Shah", TaskPriority.high, TaskStatus.todo, True, "WR-DEMO-001:rule-nur", -2, None),
+        ("WR-DEMO-001", "Verify billing settlement", DepartmentName.billing, "Sneha Rao", TaskPriority.urgent, TaskStatus.todo, True, "WR-DEMO-001:rule-bil", -2, None),
+        ("WR-DEMO-002", "Review pharmacy return slip", DepartmentName.pharmacy, "Ananya Khan", TaskPriority.normal, TaskStatus.in_progress, False, "WR-DEMO-002:rule-pha", -50, None),
+        ("WR-DEMO-002", "Confirm billing ledger closure", DepartmentName.billing, "Sneha Rao", TaskPriority.normal, TaskStatus.todo, False, "WR-DEMO-002:rule-bil", -50, None),
+        ("WR-DEMO-004", "Assign coordinator packet check", DepartmentName.coordination, "Maya Patil", TaskPriority.normal, TaskStatus.in_progress, False, "WR-DEMO-004:rule-crd", -1, None),
+        ("WR-DEMO-003", "Admission document checked", DepartmentName.nursing, "Ravi Shah", TaskPriority.normal, TaskStatus.done, False, None, -98, -2),
+        ("WR-DEMO-005", "Pharmacy attestation follow-up", DepartmentName.pharmacy, "Ananya Khan", TaskPriority.high, TaskStatus.todo, True, "WR-DEMO-005:rule-pha", -280, None),
+        ("WR-DEMO-005", "Resolve insurance co-pay receipt", DepartmentName.billing, "Sneha Rao", TaskPriority.high, TaskStatus.in_progress, False, "WR-DEMO-005:rule-bil", -280, None),
+        ("WR-DEMO-003", "Pharmacy clearance completed", DepartmentName.pharmacy, "Ananya Khan", TaskPriority.normal, TaskStatus.done, False, None, -96, -54),
+        ("WR-DEMO-006", "Re-verify coordinator packet notes", DepartmentName.coordination, "Maya Patil", TaskPriority.normal, TaskStatus.done, False, None, -820, -290),
+        ("WR-DEMO-004", "Collect ward nursing handoff sheet", DepartmentName.nursing, "Ravi Shah", TaskPriority.normal, TaskStatus.todo, False, "WR-DEMO-004:rule-nur", -1, None),
+        ("WR-DEMO-001", "Admission record verified", DepartmentName.coordination, "Maya Patil", TaskPriority.low, TaskStatus.done, False, None, -2, -1),
     ]
     sb.table("tasks").insert(
         [
@@ -279,9 +279,11 @@ def seed_demo_workspace(sb: Client, hospital_id: str, demo_session_id: str) -> N
                 "overdue": overdue,
                 "checklist_item_id": chk_ids.get(chk_key) if chk_key else None,
                 "completed_by": owner if st == TaskStatus.done else None,
-                "completed_at": _iso(-1) if st == TaskStatus.done else None,
+                "completed_at": _iso(comp_h) if comp_h is not None else None,
+                "created_at": _iso(ch),
+                "updated_at": _iso(comp_h if comp_h is not None else ch),
             }
-            for code, title, dept, owner, prio, st, overdue, chk_key in task_specs
+            for code, title, dept, owner, prio, st, overdue, chk_key, ch, comp_h in task_specs
         ]
     ).execute()
 
@@ -295,6 +297,7 @@ def seed_demo_workspace(sb: Client, hospital_id: str, demo_session_id: str) -> N
             "actor_id": str(uuid.uuid4()),
             "actor_name": "Dr. Vikram Nair",
             "actor_role": Role.clinician.value,
+            "created_at": _iso(-120),
         }
     ).execute()
 
@@ -311,13 +314,14 @@ def seed_demo_workspace(sb: Client, hospital_id: str, demo_session_id: str) -> N
                 "event_type": etype,
                 "summary": summary,
                 "is_mock": is_mock,
+                "created_at": _iso(offset_h),
             }
-            for code, actor, arole, etype, summary, is_mock in [
-                ("WR-DEMO-001", "Maya Patil", "ward_coordinator", "document_uploaded", "Uploaded nursing_clearance_demo.pdf", False),
-                ("WR-DEMO-001", "WardRelay AI", "ai_extractor", "extraction_completed", "Extraction completed (SIMULATED AI OUTPUT — DEMO MODE)", True),
-                ("WR-DEMO-001", "Ravi Shah", "nurse", "checklist_confirmed", "Confirmed admission record", False),
-                ("WR-DEMO-001", "Alex Morgan", "administrator", "task_assigned", "Assigned Verify billing settlement to Billing", False),
-                ("WR-DEMO-006", "Dr. Vikram Nair", "clinician", "review_acknowledged", "Clinician review acknowledged for WR-DEMO-006", False),
+            for code, actor, arole, etype, summary, is_mock, offset_h in [
+                ("WR-DEMO-001", "Maya Patil", "ward_coordinator", "document_uploaded", "Uploaded nursing_clearance_demo.pdf", False, -1),
+                ("WR-DEMO-001", "WardRelay AI", "ai_extractor", "extraction_completed", "Extraction completed (SIMULATED AI OUTPUT — DEMO MODE)", True, -1),
+                ("WR-DEMO-001", "Ravi Shah", "nurse", "checklist_confirmed", "Confirmed admission record", False, -2),
+                ("WR-DEMO-002", "Alex Morgan", "administrator", "task_assigned", "Assigned Verify billing settlement to Billing", False, -50),
+                ("WR-DEMO-006", "Dr. Vikram Nair", "clinician", "review_acknowledged", "Clinician review acknowledged for WR-DEMO-006", False, -120),
             ]
         ]
     ).execute()

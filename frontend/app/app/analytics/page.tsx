@@ -39,18 +39,24 @@ export default function AnalyticsPage() {
 
   useEffect(() => {
     let active = true;
-    apiFetch<AnalyticsPayload>(`/api/v1/analytics/summary?range_days=${range}`)
+    const controller = new AbortController();
+    apiFetch<AnalyticsPayload>(`/api/v1/analytics/summary?range_days=${range}`, {
+      signal: controller.signal,
+    })
       .then((res) => {
         if (active) setData(res);
       })
-      .catch(() => {
-        if (active) setData(null);
+      .catch((err) => {
+        if (active && !(err instanceof Error && err.message === "Request was cancelled.")) {
+          setData(null);
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
       });
     return () => {
       active = false;
+      controller.abort();
     };
   }, [range]);
 

@@ -878,3 +878,137 @@ def test_analytics_summary_includes_department_completion():
         assert len(body["cases_by_status"]) == 5
     finally:
         app.dependency_overrides.clear()
+
+
+def test_date_range_timezone_and_half_open_boundaries():
+    from datetime import datetime, timezone
+    from app.core.date_ranges import resolve_date_range
+
+    # Fixed clock: 2026-12-21T02:00:00Z = 2026-12-21 07:30 IST (Asia/Kolkata)
+    fixed_now = datetime(2026, 12, 21, 2, 0, 0, tzinfo=timezone.utc)
+    win_ist = resolve_date_range("today", "Asia/Kolkata", now_utc=fixed_now)
+
+    # IST midnight 2026-12-21 00:00+05:30 == 2026-12-20T18:30:00Z
+    assert win_ist.start_iso == "2026-12-20T18:30:00Z"
+    assert win_ist.end_iso == "2026-12-21T18:30:00Z"
+
+    # Half-open interval: start included, end-1s included, exact end excluded
+    assert win_ist.contains("2026-12-20T18:30:00Z") is True
+    assert win_ist.contains("2026-12-21T18:29:59Z") is True
+    assert win_ist.contains("2026-12-21T18:30:00Z") is False
+    assert win_ist.contains("2026-12-20T18:29:59Z") is False
+
+    # Same UTC instant in America/New_York (2026-12-20 21:00 EST -> Dec 20)
+    win_ny = resolve_date_range("today", "America/New_York", now_utc=fixed_now)
+    assert win_ny.start_iso == "2026-12-20T05:00:00Z"
+    assert win_ny.end_iso == "2026-12-21T05:00:00Z"
+
+
+def test_dashboard_and_analytics_period_vs_snapshot_fixed_clock(monkeypatch):
+    from datetime import datetime, timezone
+    from app.core.date_ranges import resolve_date_range as real_resolve
+    from app.models.schemas import HospitalProfile
+
+    fixed_now = datetime(2026, 12, 21, 6, 0, 0, tzinfo=timezone.utc)  # 11:30 IST on Dec 21
+    monkeypatch.setattr(
+        "app.api.routes.resolve_date_range",
+        lambda range_days, tz_name=None: real_resolve(range_days, tz_name, now_utc=fixed_now),
+    )
+
+    store = InMemoryTestStore()
+    store.get_hospital = lambda hid: HospitalProfile(
+        id=hid, name="Test Hosp", slug="test", timezone="Asia/Kolkata"
+    )
+
+    def _mk_case(cid, code, status, created_iso, updated_iso):
+        return DischargeCase(
+            id=cid,
+            hospital_id="hosp-a",
+            case_code=code,
+            patient_display_name=f"Patient {code}",
+            patient_code=f"P-{code}",
+            ward="Ward A",
+            bed="101",
+            admission_reference=f"ADM-{code}",
+            assigned_coordinator="Coord",
+            status=status,
+            created_at=created_iso,
+            updated_at=updated_iso,
+        )
+
+    # 1 today, 1 yesterday (in 7d), 1 eight days ago (in 30d), 1 thirty-five days ago (outside 30d)
+    store.cases = [
+        _mk_case("c1", "WR-1", CaseStatus.blocked, "2026-12-21T04:00:00Z", "2026-12-21T05:00:00Z"),
+        _mk_case("c2", "WR-2", CaseStatus.in_progress, "2026-12-20T04:00:00Z", "2026-12-20T05:00:00Z"),
+        _mk_case("c3", "WR-3", CaseStatus.ready_for_human_review, "2026-12-13T04:00:00Z", "2026-12-21T05:00:00Z"),
+        _mk_case("c4", "WR-4", CaseStatus.pending, "2026-11-16T04:00:00Z", "2026-11-16T05:00:00Z"),
+    ]
+    # Task created 10 days ago, completed TODAY -> must count in Today completed_tasks!
+    store.tasks = [
+        TaskItem(
+            id="t1",
+            hospital_id="hosp-a",
+            case_id="c3",
+            case_code="WR-3",
+            title="Completed today",
+            department=DepartmentName.nursing,
+            priority=TaskPriority.normal,
+            status=TaskStatus.done,
+            completed_by="Nurse",
+            completed_at="2026-12-21T05:00:00Z",
+            created_at="2026-12-11T04:00:00Z",
+            updated_at="2026-12-21T05:00:00Z",
+        ),
+        TaskItem(
+            id="t2",
+            hospital_id="hosp-a",
+            case_id="c2",
+            case_code="WR-2",
+            title="Completed 5 days ago",
+            department=DepartmentName.pharmacy,
+            priority=TaskPriority.normal,
+            status=TaskStatus.done,
+            completed_by="Pharm",
+            completed_at="2026-12-16T05:00:00Z",
+            created_at="2026-12-15T04:00:00Z",
+            updated_at="2026-12-16T05:00:00Z",
+        ),
+    ]
+
+    app.dependency_overrides[get_supabase_store] = lambda: store
+    app.dependency_overrides[get_current_user] = lambda: UserContext(
+        user_id="u-1",
+        name="Admin",
+        email="admin@a.org",
+        role=Role.administrator,
+        department=DepartmentName.coordination,
+        hospital_id="hosp-a",
+        hospital_name="Test Hosp",
+    )
+    try:
+        r_today = client.get("/api/v1/dashboard/summary?range_days=today").json()
+        r_7d = client.get("/api/v1/dashboard/summary?range_days=7d").json()
+        r_30d = client.get("/api/v1/dashboard/summary?range_days=30d").json()
+
+        # Current snapshots remain identical across ranges
+        assert r_today["kpis"]["active_cases"] == 4
+        assert r_7d["kpis"]["active_cases"] == 4
+        assert r_30d["kpis"]["active_cases"] == 4
+
+        # Period metrics respond strictly to selected calendar range
+        assert r_today["period_metrics"]["cases_created"] == 1
+        assert r_7d["period_metrics"]["cases_created"] == 2
+        assert r_30d["period_metrics"]["cases_created"] == 3
+
+        assert r_today["period_metrics"]["tasks_completed"] == 1
+        assert r_7d["period_metrics"]["tasks_completed"] == 2
+
+        # Analytics completed tasks by department uses completed_at in period
+        a_today = client.get("/api/v1/analytics/summary?range_days=today").json()
+        a_7d = client.get("/api/v1/analytics/summary?range_days=7d").json()
+        assert a_today["tasks_completed"] == 1
+        assert a_7d["tasks_completed"] == 2
+        assert a_today["cases_opened"] == 1
+        assert a_7d["cases_opened"] == 2
+    finally:
+        app.dependency_overrides.clear()

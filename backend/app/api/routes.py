@@ -19,6 +19,7 @@ from app.core.auth import (
     hash_demo_token,
 )
 from app.core.config import get_settings
+from app.core.date_ranges import DEFAULT_HOSPITAL_TIMEZONE, resolve_date_range
 from app.core.permissions import (
     require_admin,
     require_case_creation,
@@ -478,6 +479,17 @@ def accept_invitation(
 
 
 # ---------- Dashboard ----------
+def _get_hospital_timezone(store: SupabaseStore, hospital_id: str) -> str:
+    if hasattr(store, "get_hospital"):
+        try:
+            hosp = store.get_hospital(hospital_id)
+            if hosp and getattr(hosp, "timezone", None):
+                return hosp.timezone
+        except Exception:
+            pass
+    return DEFAULT_HOSPITAL_TIMEZONE
+
+
 @router.get("/dashboard/summary")
 def get_dashboard_summary(
     range_days: str = Query(default="today", pattern="^(today|7d|30d)$"),
@@ -488,38 +500,33 @@ def get_dashboard_summary(
     tasks = store.list_tasks(user.hospital_id)
     docs = store.list_documents(user.hospital_id)
     audits = store.list_audit_events(user.hospital_id)
+    reviews = store.list_review_events(user.hospital_id) if hasattr(store, "list_review_events") else []
 
-    now = datetime.now(timezone.utc)
-    if range_days == "today":
-        cutoff = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        range_label = "Today"
-    elif range_days == "7d":
-        cutoff = now - timedelta(days=7)
-        range_label = "Last 7 days"
-    else:
-        cutoff = now - timedelta(days=30)
-        range_label = "Last 30 days"
+    tz_name = _get_hospital_timezone(store, user.hospital_id)
+    window = resolve_date_range(range_days, tz_name)
 
-    def _in_range(iso_ts: str) -> bool:
-        try:
-            dt = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
-            return dt >= cutoff
-        except Exception:
-            return True
-
-    scoped_cases = [c for c in cases if _in_range(c.updated_at)]
-    scoped_tasks = [t for t in tasks if _in_range(t.updated_at)]
-
-    active_count = len([c for c in scoped_cases if c.status != CaseStatus.review_acknowledged])
-    blocked_count = len([c for c in scoped_cases if c.status == CaseStatus.blocked])
-    ready_count = len([c for c in scoped_cases if c.status == CaseStatus.ready_for_human_review])
-    overdue_tasks = [t for t in scoped_tasks if t.overdue and t.status != TaskStatus.done]
+    # Current snapshot metrics (independent of date filter)
+    active_count = len([c for c in cases if c.status != CaseStatus.review_acknowledged])
+    blocked_count = len([c for c in cases if c.status == CaseStatus.blocked])
+    ready_count = len([c for c in cases if c.status == CaseStatus.ready_for_human_review])
+    overdue_tasks = [t for t in tasks if t.overdue and t.status != TaskStatus.done]
     docs_needing_review = [
         d
         for d in docs
         if d.processing_status
         in (DocumentProcessingStatus.needs_review, DocumentProcessingStatus.manual_review_required)
     ]
+
+    # Period-filtered metrics (strict half-open [start_utc, end_utc) in hospital timezone)
+    cases_created_in_period = [c for c in cases if window.contains(c.created_at)]
+    tasks_completed_in_period = [
+        t for t in tasks if t.status == TaskStatus.done and window.contains(t.completed_at)
+    ]
+    docs_uploaded_in_period = [d for d in docs if window.contains(d.created_at)]
+    reviews_ack_in_period = [
+        r for r in reviews if r.action == "acknowledged" and window.contains(r.created_at)
+    ]
+    scoped_audits = [a for a in audits if window.contains(a.created_at)]
 
     dept_workload = []
     for dept in (
@@ -528,32 +535,40 @@ def get_dashboard_summary(
         DepartmentName.billing,
         DepartmentName.coordination,
     ):
-        dept_tasks = [t for t in scoped_tasks if t.department == dept]
+        dept_tasks = [t for t in tasks if t.department == dept]
         open_tasks = [t for t in dept_tasks if t.status != TaskStatus.done]
+        completed_period = [t for t in tasks_completed_in_period if t.department == dept]
         dept_workload.append(
             {
                 "department": dept.value,
                 "open": len(open_tasks),
                 "total": len(dept_tasks),
+                "completed_in_period": len(completed_period),
             }
         )
 
-    # Real activity series grouped by date (empty if no cases yet)
-    activity_series = []
-    if scoped_cases:
-        buckets: dict[str, dict[str, int]] = {}
-        for c in scoped_cases:
-            label = c.updated_at[:10]
-            if label not in buckets:
-                buckets[label] = {"moved": 0, "blocked": 0}
-            if c.status in (CaseStatus.ready_for_human_review, CaseStatus.review_acknowledged):
-                buckets[label]["moved"] += 1
-            elif c.status == CaseStatus.blocked:
-                buckets[label]["blocked"] += 1
-        activity_series = [
-            {"day": k[5:], "moved": v["moved"], "blocked": v["blocked"]}
-            for k, v in sorted(buckets.items())
-        ]
+    # Period-scoped activity series grouped by hospital-local calendar date
+    buckets: dict[str, dict[str, int]] = {}
+    for c in cases_created_in_period:
+        day_str = window.local_date_str(c.created_at)
+        if not day_str:
+            continue
+        bucket = buckets.setdefault(day_str, {"moved": 0, "blocked": 0, "completed": 0})
+        if c.status in (CaseStatus.ready_for_human_review, CaseStatus.review_acknowledged):
+            bucket["moved"] += 1
+        elif c.status == CaseStatus.blocked:
+            bucket["blocked"] += 1
+    for t in tasks_completed_in_period:
+        day_str = window.local_date_str(t.completed_at)
+        if not day_str:
+            continue
+        bucket = buckets.setdefault(day_str, {"moved": 0, "blocked": 0, "completed": 0})
+        bucket["completed"] += 1
+
+    activity_series = [
+        {"day": k[5:], "moved": v["moved"], "blocked": v["blocked"], "completed": v["completed"]}
+        for k, v in sorted(buckets.items())
+    ]
 
     if not cases:
         insight_text = "Your workspace is ready. Create your first discharge case or configure checklist rules to begin."
@@ -562,18 +577,30 @@ def get_dashboard_summary(
             dept_workload, key=lambda d: d["open"], default={"department": "Coordination", "open": 0}
         )
         insight_text = (
-            f"{range_label}: {blocked_count} case(s) have administrative blockers. "
-            f"{highest_dept['department']} currently has {highest_dept['open']} open task(s)."
+            f"Current snapshot: {blocked_count} case(s) blocked; {highest_dept['department']} has "
+            f"{highest_dept['open']} open task(s). {window.range_label}: {len(cases_created_in_period)} "
+            f"case(s) opened and {len(tasks_completed_in_period)} task(s) completed."
         )
 
     return {
         "range_days": range_days,
-        "range_label": range_label,
+        "range_label": window.range_label,
+        "timezone": window.timezone_name,
+        "window": {
+            "start_utc": window.start_iso,
+            "end_utc": window.end_iso,
+        },
         "kpis": {
             "active_cases": active_count,
             "blocked": blocked_count,
             "ready_for_human_review": ready_count,
             "overdue_tasks": len(overdue_tasks),
+        },
+        "period_metrics": {
+            "cases_created": len(cases_created_in_period),
+            "tasks_completed": len(tasks_completed_in_period),
+            "documents_uploaded": len(docs_uploaded_in_period),
+            "reviews_acknowledged": len(reviews_ack_in_period),
         },
         "department_focus": {
             "department": user.department.value,
@@ -597,7 +624,7 @@ def get_dashboard_summary(
         "recent_cases": cases[:5],
         "department_workload": dept_workload,
         "upcoming_tasks": [t for t in tasks if t.status != TaskStatus.done][:4],
-        "recent_updates": audits[:4],
+        "recent_updates": scoped_audits[:4],
     }
 
 
@@ -1554,25 +1581,18 @@ def get_analytics_summary(
     tasks = store.list_tasks(user.hospital_id)
     items = store.list_checklist_items(user.hospital_id)
 
-    now = datetime.now(timezone.utc)
-    if range_days == "today":
-        cutoff = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    elif range_days == "7d":
-        cutoff = now - timedelta(days=7)
-    else:
-        cutoff = now - timedelta(days=30)
+    tz_name = _get_hospital_timezone(store, user.hospital_id)
+    window = resolve_date_range(range_days, tz_name)
 
-    def _in_range(iso_ts: str) -> bool:
-        try:
-            return datetime.fromisoformat(iso_ts.replace("Z", "+00:00")) >= cutoff
-        except Exception:
-            return True
-
-    scoped_cases = [c for c in cases if _in_range(c.created_at)]
-    ready_or_ack = [
+    scoped_cases = [c for c in cases if window.contains(c.created_at)]
+    moved_in_period = [
         c
-        for c in scoped_cases
+        for c in cases
         if c.status in (CaseStatus.ready_for_human_review, CaseStatus.review_acknowledged)
+        and window.contains(c.updated_at)
+    ]
+    completed_in_period = [
+        t for t in tasks if t.status == TaskStatus.done and window.contains(t.completed_at)
     ]
     open_blockers = [
         i
@@ -1580,27 +1600,27 @@ def get_analytics_summary(
         if i.status in (ChecklistItemStatus.blocked, ChecklistItemStatus.needs_confirmation, ChecklistItemStatus.not_found)
     ]
 
-    dept_blockers = []
-    for dept in (DepartmentName.nursing, DepartmentName.billing, DepartmentName.pharmacy, DepartmentName.coordination):
-        dept_blockers.append(
-            {
-                "department": dept.value,
-                "blockers": len([i for i in open_blockers if i.owner_department == dept]),
-            }
-        )
+    dept_blockers = [
+        {
+            "department": dept.value,
+            "blockers": len([i for i in open_blockers if i.owner_department == dept]),
+        }
+        for dept in (DepartmentName.nursing, DepartmentName.billing, DepartmentName.pharmacy, DepartmentName.coordination)
+    ]
 
     movement_by_day = []
     if scoped_cases:
         counts: dict[str, int] = {}
         for c in scoped_cases:
-            d = c.created_at[:10]
-            counts[d] = counts.get(d, 0) + 1
+            d = window.local_date_str(c.created_at)
+            if d:
+                counts[d] = counts.get(d, 0) + 1
         movement_by_day = [{"day": k[5:], "count": v} for k, v in sorted(counts.items())]
 
     median_min: Optional[int] = None
-    if ready_or_ack:
+    if moved_in_period:
         durations = []
-        for c in ready_or_ack:
+        for c in moved_in_period:
             try:
                 start = datetime.fromisoformat(c.created_at.replace("Z", "+00:00"))
                 end = datetime.fromisoformat(c.updated_at.replace("Z", "+00:00"))
@@ -1613,15 +1633,22 @@ def get_analytics_summary(
 
     return {
         "range_days": range_days,
+        "range_label": window.range_label,
+        "timezone": window.timezone_name,
+        "window": {
+            "start_utc": window.start_iso,
+            "end_utc": window.end_iso,
+        },
         "cases_opened": len(scoped_cases),
-        "moved_to_review": len(ready_or_ack),
+        "moved_to_review": len(moved_in_period),
+        "tasks_completed": len(completed_in_period),
         "median_checklist_minutes": median_min,
         "open_blockers": len(open_blockers),
         "blockers_by_department": dept_blockers,
         "tasks_completed_by_department": [
             {
                 "department": dept.value,
-                "completed": len([t for t in tasks if t.department == dept and t.status == TaskStatus.done]),
+                "completed": len([t for t in completed_in_period if t.department == dept]),
                 "open": len([t for t in tasks if t.department == dept and t.status != TaskStatus.done]),
             }
             for dept in (DepartmentName.nursing, DepartmentName.pharmacy, DepartmentName.billing, DepartmentName.coordination)
@@ -1634,7 +1661,7 @@ def get_analytics_summary(
         "task_aging": [
             {"bucket": "Open", "count": len([t for t in tasks if t.status != TaskStatus.done and not t.overdue])},
             {"bucket": "Overdue", "count": len([t for t in tasks if t.status != TaskStatus.done and t.overdue])},
-            {"bucket": "Done", "count": len([t for t in tasks if t.status == TaskStatus.done])},
+            {"bucket": "Done (period)", "count": len(completed_in_period)},
         ],
     }
 
