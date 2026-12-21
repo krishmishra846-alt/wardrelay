@@ -248,6 +248,7 @@ class TeamMember(BaseModel):
     department: DepartmentName
     designation: str = ""
     status: str = "active"
+    created_at: Optional[str] = None
 
 
 class HospitalProfile(BaseModel):
@@ -267,9 +268,12 @@ class InvitationItem(BaseModel):
     role: Role
     department: DepartmentName
     invited_by_name: str
-    token: str
+    token: str = ""
     status: str
     created_at: str
+    expires_at: Optional[str] = None
+    accepted_at: Optional[str] = None
+    revoked_at: Optional[str] = None
 
 
 class AuthIdentity(BaseModel):

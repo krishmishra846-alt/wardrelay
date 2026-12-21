@@ -1,9 +1,10 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Eye, EyeOff, MailCheck, ShieldCheck } from "lucide-react";
+import { Eye, EyeOff, LogOut, MailCheck, ShieldCheck, UserCheck } from "lucide-react";
+import { clearDemoToken } from "@/lib/api/client";
 import { useRole } from "@/components/providers/role-provider";
 import { getSupabaseBrowserClient, isSupabaseConfigured } from "@/lib/supabase/client";
 
@@ -19,8 +20,17 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
   const [mode, setMode] = useState<"signin" | "signup">(initialMode);
   const [animating, setAnimating] = useState(false);
 
+  const prefilledEmail = searchParams.get("email") || "";
+  const nextTarget = searchParams.get("next") || "/app/dashboard";
+  const isSwitchFlow = searchParams.get("switch") === "1";
+
+  const [existingSessionEmail, setExistingSessionEmail] = useState<string | null>(null);
+  const [checkingSession, setCheckingSession] = useState(
+    () => Boolean(getSupabaseBrowserClient()) && !isSwitchFlow
+  );
+
   // Sign in state
-  const [loginEmail, setLoginEmail] = useState("");
+  const [loginEmail, setLoginEmail] = useState(prefilledEmail);
   const [loginPassword, setLoginPassword] = useState("");
   const [showLoginPw, setShowLoginPw] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
@@ -28,7 +38,39 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
   // Create account state
   const [fullName, setFullName] = useState("");
   const [hospitalName, setHospitalName] = useState("");
-  const [signupEmail, setSignupEmail] = useState("");
+  const [signupEmail, setSignupEmail] = useState(prefilledEmail);
+
+  useEffect(() => {
+    let active = true;
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase || isSwitchFlow) {
+      return;
+    }
+    supabase.auth
+      .getUser()
+      .then(({ data }) => {
+        if (active && data.user?.email) {
+          setExistingSessionEmail(data.user.email);
+        }
+      })
+      .finally(() => {
+        if (active) setCheckingSession(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isSwitchFlow]);
+
+  const handleUseAnotherAccount = async () => {
+    const supabase = getSupabaseBrowserClient();
+    if (supabase) {
+      await supabase.auth.signOut({ scope: "local" });
+    }
+    clearDemoToken();
+    await refreshSession();
+    setExistingSessionEmail(null);
+    setErrorMsg(null);
+  };
   const [signupPassword, setSignupPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showSignupPw, setShowSignupPw] = useState(false);
@@ -77,8 +119,7 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
       }
       await refreshSession();
       toast("Signed in successfully.", "success");
-      const next = searchParams.get("next") || "/app/dashboard";
-      router.push(next);
+      router.push(nextTarget);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Sign in failed.");
     } finally {
@@ -118,7 +159,9 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
         email: signupEmail.trim(),
         password: signupPassword,
         options: {
-          emailRedirectTo: `${window.location.origin}/auth/callback?next=/onboarding`,
+          emailRedirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(
+            nextTarget.startsWith("/invite/accept") ? nextTarget : "/onboarding"
+          )}`,
           data: {
             full_name: fullName.trim(),
             hospital_name: hospitalName.trim(),
@@ -131,8 +174,13 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
       }
       if (data.session) {
         await refreshSession();
-        toast("Account created. Complete hospital onboarding.", "success");
-        router.push("/onboarding");
+        if (nextTarget.startsWith("/invite/accept")) {
+          toast("Account created. Returning to invitation acceptance.", "success");
+          router.push(nextTarget);
+        } else {
+          toast("Account created. Complete hospital onboarding.", "success");
+          router.push("/onboarding");
+        }
       } else if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
         setErrorMsg(
           "An account with this email already exists. Sign in, reset your password, or use Resend verification if it was never confirmed."
@@ -159,7 +207,9 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
         type: "signup",
         email: signupEmail.trim(),
         options: {
-          emailRedirectTo: `${window.location.origin}/auth/callback?next=/onboarding`,
+          emailRedirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(
+            nextTarget.startsWith("/invite/accept") ? nextTarget : "/onboarding"
+          )}`,
         },
       });
       if (error) {
@@ -184,7 +234,7 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
     const { error } = await supabase.auth.signInWithOAuth({
       provider: "google",
       options: {
-        redirectTo: `${window.location.origin}/auth/callback`,
+        redirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(nextTarget)}`,
       },
     });
     if (error) setErrorMsg(error.message);
@@ -215,6 +265,42 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
       </div>
 
       <div className="relative w-full max-w-[960px] md:h-[620px] rounded-[28px] border border-[#E3ECE9] bg-white shadow-[0_20px_50px_rgba(15,98,95,0.08)] overflow-hidden">
+        {!checkingSession && existingSessionEmail ? (
+          <div className="flex h-full flex-col items-center justify-center p-8 sm:p-12 text-center">
+            <div className="max-w-md w-full space-y-5 rounded-2xl border border-[#E3ECE9] bg-[#F4F7F6] p-6 sm:p-8">
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#E7F4F0] text-[#147D78]">
+                <UserCheck className="h-6 w-6" />
+              </div>
+              <div>
+                <h1 className="text-xl font-semibold text-[#192F36]">
+                  Active session detected
+                </h1>
+                <p className="mt-2 text-sm text-[#718389]">
+                  You&apos;re currently signed in as{" "}
+                  <strong className="text-[#192F36]">{existingSessionEmail}</strong>.
+                </p>
+              </div>
+              <div className="space-y-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={() => router.push(nextTarget)}
+                  className="w-full min-h-[44px] rounded-xl bg-[#147D78] hover:bg-[#105F5B] px-4 py-2.5 text-sm font-semibold text-white transition-colors"
+                >
+                  Continue with this account
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleUseAnotherAccount()}
+                  className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-[#E3ECE9] bg-white hover:bg-[#F0F8F5] px-4 py-2.5 text-sm font-semibold text-[#192F36] transition-colors"
+                >
+                  <LogOut className="h-4 w-4 text-[#718389]" />
+                  <span>Use another account</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+        <>
         {/* Mobile mode switch */}
         <div className="flex md:hidden items-center justify-between px-5 py-3.5 bg-[#0F625F] text-white">
           <Link href="/" className="flex items-center gap-2 font-semibold text-sm hover:opacity-90">
@@ -632,6 +718,8 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
             <span>Administrative readiness workflow • Human review required</span>
           </div>
         </div>
+        </>
+        )}
       </div>
     </div>
   );

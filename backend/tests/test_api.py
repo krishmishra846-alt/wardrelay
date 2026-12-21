@@ -1156,3 +1156,285 @@ def test_my_work_and_notifications_scoping():
     finally:
         app.dependency_overrides.clear()
 
+
+def test_invitation_lifecycle_token_security_and_nurse_rbac():
+    import hashlib
+    from datetime import datetime, timedelta, timezone
+    from app.models.schemas import InvitationItem, TeamMember
+
+    class InviteStore(InMemoryTestStore):
+        def __init__(self):
+            super().__init__()
+            self.hospitals = {"hosp-a": "City Care Hospital"}
+            self.invitations = []
+            self.memberships = [
+                {
+                    "id": "mem-admin",
+                    "hospital_id": "hosp-a",
+                    "user_id": "u-admin",
+                    "display_name": "Admin One",
+                    "email": "admin@citycare.org",
+                    "role": "administrator",
+                    "department": "Coordination",
+                    "status": "active",
+                    "created_at": "2026-12-20T00:00:00Z",
+                }
+            ]
+
+        def list_members(self, hospital_id: str):
+            return [
+                TeamMember(
+                    id=m["id"],
+                    hospital_id=m["hospital_id"],
+                    user_id=m["user_id"],
+                    name=m["display_name"],
+                    email=m["email"],
+                    role=Role(m["role"]),
+                    department=DepartmentName(m["department"]),
+                    status=m["status"],
+                    created_at=m["created_at"],
+                )
+                for m in self.memberships
+                if m["hospital_id"] == hospital_id
+            ]
+
+        def list_hospital_invitations(self, hospital_id: str):
+            return [
+                InvitationItem(
+                    id=i["id"],
+                    hospital_id=i["hospital_id"],
+                    email=i["email"],
+                    role=Role(i["role"]),
+                    department=DepartmentName(i["department"]),
+                    invited_by_name=i["invited_by_name"],
+                    token="",
+                    status=i["status"],
+                    created_at=i["created_at"],
+                    expires_at=i["expires_at"],
+                )
+                for i in self.invitations
+                if i["hospital_id"] == hospital_id
+            ]
+
+        def create_invitation(self, hospital_id, invited_by, invited_by_name, email, role, department):
+            norm = email.strip().lower()
+            if any(i["hospital_id"] == hospital_id and i["email"] == norm and i["status"] == "pending" for i in self.invitations):
+                raise ValueError("An active pending invitation already exists for this email.")
+            raw = f"raw-{len(self.invitations)+1}-" + ("x" * 24)
+            h = hashlib.sha256(raw.encode()).hexdigest()
+            inv = {
+                "id": f"inv-{len(self.invitations)+1}",
+                "hospital_id": hospital_id,
+                "email": norm,
+                "role": role.value,
+                "department": department.value,
+                "invited_by": invited_by,
+                "invited_by_name": invited_by_name,
+                "token": h,
+                "status": "pending",
+                "created_at": "2026-12-21T00:00:00Z",
+                "expires_at": (datetime.now(timezone.utc) + timedelta(hours=72)).isoformat(),
+                "accepted_user_id": None,
+            }
+            self.invitations.append(inv)
+            return InvitationItem(
+                id=inv["id"],
+                hospital_id=hospital_id,
+                email=norm,
+                role=role,
+                department=department,
+                invited_by_name=invited_by_name,
+                token=raw,
+                status="pending",
+                created_at=inv["created_at"],
+                expires_at=inv["expires_at"],
+            )
+
+        def resend_invitation(self, hospital_id, invitation_id):
+            inv = next((i for i in self.invitations if i["id"] == invitation_id and i["hospital_id"] == hospital_id), None)
+            if not inv:
+                raise ValueError("Invitation not found.")
+            if inv["status"] in ("accepted", "revoked"):
+                raise ValueError(f"Cannot resend {inv['status']} invitation.")
+            raw = f"resent-{invitation_id}-" + ("y" * 24)
+            inv["token"] = hashlib.sha256(raw.encode()).hexdigest()
+            inv["expires_at"] = (datetime.now(timezone.utc) + timedelta(hours=72)).isoformat()
+            return InvitationItem(
+                id=inv["id"],
+                hospital_id=hospital_id,
+                email=inv["email"],
+                role=Role(inv["role"]),
+                department=DepartmentName(inv["department"]),
+                invited_by_name=inv["invited_by_name"],
+                token=raw,
+                status=inv["status"],
+                created_at=inv["created_at"],
+                expires_at=inv["expires_at"],
+            )
+
+        def revoke_invitation(self, hospital_id, invitation_id):
+            for i in self.invitations:
+                if i["id"] == invitation_id and i["hospital_id"] == hospital_id:
+                    i["status"] = "revoked"
+
+        def inspect_invitation(self, raw_token):
+            h = hashlib.sha256(raw_token.encode()).hexdigest()
+            inv = next((i for i in self.invitations if i["token"] == h), None)
+            if not inv:
+                return {"valid": False, "status": "invalid", "error": "Invitation not found."}
+            exp = datetime.fromisoformat(inv["expires_at"].replace("Z", "+00:00"))
+            st = "expired" if (inv["status"] == "pending" and exp <= datetime.now(timezone.utc)) else inv["status"]
+            return {
+                "valid": st == "pending",
+                "status": st,
+                "hospital_id": inv["hospital_id"],
+                "hospital_name": self.hospitals.get(inv["hospital_id"]),
+                "email": inv["email"],
+                "role": inv["role"],
+                "department": inv["department"],
+                "invited_by_name": inv["invited_by_name"],
+                "expires_at": inv["expires_at"],
+                "error": None if st == "pending" else f"Invitation is {st}.",
+            }
+
+        def accept_invitation(self, raw_token, identity):
+            if not identity.email_verified:
+                raise PermissionError("Verify your email first.")
+            h = hashlib.sha256(raw_token.encode()).hexdigest()
+            inv = next((i for i in self.invitations if i["token"] == h), None)
+            if not inv:
+                raise ValueError("Invitation not found.")
+            if inv["email"].lower() != identity.email.lower():
+                raise PermissionError("This invitation was issued to a different email address.")
+            if inv["status"] == "revoked":
+                raise ValueError("This invitation has been revoked.")
+            exp = datetime.fromisoformat(inv["expires_at"].replace("Z", "+00:00"))
+            if inv["status"] == "pending" and exp <= datetime.now(timezone.utc):
+                raise ValueError("This invitation has expired.")
+            if inv["status"] == "accepted":
+                raise ValueError("This invitation has already been accepted.")
+            self.memberships.append(
+                {
+                    "id": f"mem-{len(self.memberships)+1}",
+                    "hospital_id": inv["hospital_id"],
+                    "user_id": identity.user_id,
+                    "display_name": identity.name,
+                    "email": identity.email,
+                    "role": inv["role"],
+                    "department": inv["department"],
+                    "status": "active",
+                    "created_at": "2026-12-21T01:00:00Z",
+                }
+            )
+            inv["status"] = "accepted"
+            inv["accepted_user_id"] = identity.user_id
+            return {"hospital_id": inv["hospital_id"], "role": inv["role"], "department": inv["department"]}
+
+    store = InviteStore()
+    admin_user = UserContext(
+        user_id="u-admin",
+        name="Admin One",
+        email="admin@citycare.org",
+        role=Role.administrator,
+        department=DepartmentName.coordination,
+        hospital_id="hosp-a",
+        hospital_name="City Care Hospital",
+    )
+    app.dependency_overrides[get_supabase_store] = lambda: store
+    app.dependency_overrides[get_current_user] = lambda: admin_user
+
+    try:
+        # 1. Admin creates Nurse invitation
+        r_inv = client.post(
+            "/api/v1/settings/invitations",
+            json={"email": "nurse.riya@citycare.org", "role": "nurse", "department": "Nursing"},
+        )
+        assert r_inv.status_code == 201
+        raw_token = r_inv.json()["token"]
+        assert len(raw_token) >= 24
+        # DB only stores hash, not raw token
+        assert store.invitations[0]["token"] != raw_token
+
+        # Duplicate active pending invitation rejected (409)
+        r_dup = client.post(
+            "/api/v1/settings/invitations",
+            json={"email": "nurse.riya@citycare.org", "role": "nurse", "department": "Nursing"},
+        )
+        assert r_dup.status_code == 409
+
+        # 2. Public inspect returns verified hospital, role, department
+        r_insp = client.get(f"/api/v1/invitations/inspect?token={raw_token}")
+        assert r_insp.status_code == 200
+        assert r_insp.json()["valid"] is True
+        assert r_insp.json()["hospital_name"] == "City Care Hospital"
+        assert r_insp.json()["role"] == "nurse"
+        assert r_insp.json()["department"] == "Nursing"
+
+        # Tampered token rejected
+        r_bad = client.get("/api/v1/invitations/inspect?token=tampered-invalid-token-123456")
+        assert r_bad.json()["valid"] is False
+
+        # 3. Wrong account (Admin) tries to accept Nurse invitation -> 403
+        app.dependency_overrides[get_authenticated_identity] = lambda: AuthIdentity(
+            user_id="u-admin",
+            email="admin@citycare.org",
+            name="Admin One",
+            email_verified=True,
+            onboarded=True,
+            hospital_id="hosp-a",
+            role=Role.administrator,
+            department=DepartmentName.coordination,
+        )
+        r_wrong = client.post(f"/api/v1/invitations/{raw_token}/accept")
+        assert r_wrong.status_code == 403
+
+        # 4. Resend rotates token and invalidates old token
+        r_resend = client.post(f"/api/v1/settings/invitations/{r_inv.json()['id']}/resend")
+        assert r_resend.status_code == 200
+        new_token = r_resend.json()["token"]
+        assert new_token != raw_token
+        assert client.get(f"/api/v1/invitations/inspect?token={raw_token}").json()["valid"] is False
+
+        # 5. Nurse accepts with matching verified email -> joins hosp-a as Nurse
+        app.dependency_overrides[get_authenticated_identity] = lambda: AuthIdentity(
+            user_id="u-nurse",
+            email="nurse.riya@citycare.org",
+            name="Riya Nurse",
+            email_verified=True,
+            onboarded=False,
+        )
+        r_acc = client.post(f"/api/v1/invitations/{new_token}/accept")
+        assert r_acc.status_code == 200
+        assert r_acc.json()["role"] == "nurse"
+        assert r_acc.json()["department"] == "Nursing"
+
+        # Reuse of accepted token rejected
+        r_reuse = client.post(f"/api/v1/invitations/{new_token}/accept")
+        assert r_reuse.status_code == 409
+
+        # Admin membership remains unchanged
+        admin_mem = next(m for m in store.memberships if m["user_id"] == "u-admin")
+        assert admin_mem["role"] == "administrator"
+
+        # 6. Nurse RBAC enforcement on admin endpoints
+        nurse_ctx = UserContext(
+            user_id="u-nurse",
+            name="Riya Nurse",
+            email="nurse.riya@citycare.org",
+            role=Role.nurse,
+            department=DepartmentName.nursing,
+            hospital_id="hosp-a",
+            hospital_name="City Care Hospital",
+        )
+        app.dependency_overrides[get_current_user] = lambda: nurse_ctx
+        assert client.get("/api/v1/settings/invitations").status_code == 403
+        assert client.get("/api/v1/settings/team").status_code == 403
+        assert client.post(
+            "/api/v1/settings/invitations",
+            json={"email": "x@citycare.org", "role": "administrator", "department": "Coordination"},
+        ).status_code == 403
+        assert client.patch("/api/v1/settings/team/mem-admin", json={"role": "nurse"}).status_code == 403
+    finally:
+        app.dependency_overrides.clear()
+
+

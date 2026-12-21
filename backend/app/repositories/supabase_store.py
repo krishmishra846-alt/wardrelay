@@ -1,6 +1,8 @@
+import hashlib
 import re
+import secrets
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 from supabase import Client
 from app.core.auth import get_supabase_admin
@@ -282,6 +284,62 @@ class SupabaseStore:
         )
         return {"hospital_id": hosp_id, "hospital_name": payload.hospital_name.strip()}
 
+    def _invitation_to_model(self, r: dict, raw_token: str = "") -> InvitationItem:
+        expires_at = r.get("expires_at")
+        if not expires_at and r.get("created_at"):
+            try:
+                created_dt = datetime.fromisoformat(r["created_at"].replace("Z", "+00:00"))
+                expires_at = (created_dt + timedelta(hours=72)).isoformat()
+            except Exception:
+                expires_at = None
+
+        status_val = r["status"]
+        if status_val == "pending" and expires_at:
+            try:
+                exp_dt = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+                if exp_dt <= datetime.now(timezone.utc):
+                    status_val = "expired"
+            except Exception:
+                pass
+
+        return InvitationItem(
+            id=r["id"],
+            hospital_id=r["hospital_id"],
+            email=r["email"],
+            role=Role(r["role"]),
+            department=DepartmentName(r["department"]),
+            invited_by_name=r["invited_by_name"],
+            token=raw_token,
+            status=status_val,
+            created_at=r["created_at"],
+            expires_at=expires_at,
+            accepted_at=r.get("accepted_at"),
+            revoked_at=r.get("revoked_at"),
+        )
+
+    def _find_invitation_by_token(self, raw_token: str) -> Optional[dict]:
+        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        res = (
+            self.sb.table("invitations")
+            .select("*")
+            .eq("token", token_hash)
+            .limit(1)
+            .execute()
+        )
+        if res.data:
+            return res.data[0]
+        # Legacy fallback if token_hash column exists or legacy unhashed row
+        res_legacy = (
+            self.sb.table("invitations")
+            .select("*")
+            .eq("token", raw_token)
+            .limit(1)
+            .execute()
+        )
+        if res_legacy.data:
+            return res_legacy.data[0]
+        return None
+
     def get_pending_invitations_for_email(self, email: str) -> List[InvitationItem]:
         res = (
             self.sb.table("invitations")
@@ -290,20 +348,8 @@ class SupabaseStore:
             .eq("status", "pending")
             .execute()
         )
-        return [
-            InvitationItem(
-                id=r["id"],
-                hospital_id=r["hospital_id"],
-                email=r["email"],
-                role=Role(r["role"]),
-                department=DepartmentName(r["department"]),
-                invited_by_name=r["invited_by_name"],
-                token=r["token"],
-                status=r["status"],
-                created_at=r["created_at"],
-            )
-            for r in (res.data or [])
-        ]
+        items = [self._invitation_to_model(r) for r in (res.data or [])]
+        return [i for i in items if i.status == "pending"]
 
     def list_hospital_invitations(self, hospital_id: str) -> List[InvitationItem]:
         res = (
@@ -313,20 +359,7 @@ class SupabaseStore:
             .order("created_at", desc=True)
             .execute()
         )
-        return [
-            InvitationItem(
-                id=r["id"],
-                hospital_id=r["hospital_id"],
-                email=r["email"],
-                role=Role(r["role"]),
-                department=DepartmentName(r["department"]),
-                invited_by_name=r["invited_by_name"],
-                token=r["token"],
-                status=r["status"],
-                created_at=r["created_at"],
-            )
-            for r in (res.data or [])
-        ]
+        return [self._invitation_to_model(r) for r in (res.data or [])]
 
     def create_invitation(
         self,
@@ -337,77 +370,227 @@ class SupabaseStore:
         role: Role,
         department: DepartmentName,
     ) -> InvitationItem:
-        token = uuid.uuid4().hex
-        res = (
-            self.sb.table("invitations")
-            .insert(
-                {
-                    "hospital_id": hospital_id,
-                    "email": email.strip().lower(),
-                    "role": role.value,
-                    "department": department.value,
-                    "invited_by": invited_by,
-                    "invited_by_name": invited_by_name,
-                    "token": token,
-                    "status": "pending",
-                }
-            )
+        normalized_email = email.strip().lower()
+        existing_member = (
+            self.sb.table("memberships")
+            .select("id")
+            .eq("hospital_id", hospital_id)
+            .ilike("email", normalized_email)
+            .eq("status", "active")
+            .limit(1)
             .execute()
         )
-        r = res.data[0]
-        return InvitationItem(
-            id=r["id"],
-            hospital_id=r["hospital_id"],
-            email=r["email"],
-            role=Role(r["role"]),
-            department=DepartmentName(r["department"]),
-            invited_by_name=r["invited_by_name"],
-            token=r["token"],
-            status=r["status"],
-            created_at=r["created_at"],
-        )
+        if existing_member.data:
+            raise ValueError("This user is already an active member of this hospital workspace.")
 
-    def accept_invitation(self, token: str, identity: AuthIdentity) -> dict:
+        existing_pending = (
+            self.sb.table("invitations")
+            .select("*")
+            .eq("hospital_id", hospital_id)
+            .ilike("email", normalized_email)
+            .eq("status", "pending")
+            .execute()
+        )
+        for row in (existing_pending.data or []):
+            model = self._invitation_to_model(row)
+            if model.status == "pending":
+                raise ValueError(
+                    "An active pending invitation already exists for this email. Use Resend or Revoke instead."
+                )
+            self.sb.table("invitations").update({"status": "revoked"}).eq("id", row["id"]).execute()
+
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        expires_at = (datetime.now(timezone.utc) + timedelta(hours=72)).isoformat()
+        insert_payload = {
+            "hospital_id": hospital_id,
+            "email": normalized_email,
+            "role": role.value,
+            "department": department.value,
+            "invited_by": invited_by,
+            "invited_by_name": invited_by_name,
+            "token": token_hash,
+            "status": "pending",
+        }
+        try:
+            res = (
+                self.sb.table("invitations")
+                .insert(
+                    {
+                        **insert_payload,
+                        "token_hash": token_hash,
+                        "expires_at": expires_at,
+                    }
+                )
+                .execute()
+            )
+        except Exception:
+            res = self.sb.table("invitations").insert(insert_payload).execute()
+
+        r = res.data[0]
+        return self._invitation_to_model(r, raw_token=raw_token)
+
+    def resend_invitation(self, hospital_id: str, invitation_id: str) -> InvitationItem:
         res = (
             self.sb.table("invitations")
             .select("*")
-            .eq("token", token)
-            .eq("status", "pending")
+            .eq("id", invitation_id)
+            .eq("hospital_id", hospital_id)
             .limit(1)
             .execute()
         )
         if not res.data:
-            raise ValueError("Invitation not found or already used.")
-        inv = res.data[0]
-        if inv["email"].lower() != identity.email.lower():
-            raise PermissionError("This invitation was issued to a different email address.")
+            raise ValueError("Invitation not found.")
+        row = res.data[0]
+        if row["status"] == "accepted":
+            raise ValueError("Cannot resend an invitation that has already been accepted.")
+        if row["status"] == "revoked":
+            raise ValueError("Cannot resend a revoked invitation. Send a new invitation instead.")
 
-        self.sb.table("memberships").insert(
-            {
-                "hospital_id": inv["hospital_id"],
-                "user_id": identity.user_id,
-                "display_name": identity.name,
-                "email": identity.email,
-                "role": inv["role"],
-                "department": inv["department"],
-                "status": "active",
-            }
-        ).execute()
-        self.sb.table("invitations").update({"status": "accepted"}).eq("id", inv["id"]).execute()
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        expires_at = (datetime.now(timezone.utc) + timedelta(hours=72)).isoformat()
+        try:
+            upd = (
+                self.sb.table("invitations")
+                .update(
+                    {
+                        "token": token_hash,
+                        "token_hash": token_hash,
+                        "expires_at": expires_at,
+                        "status": "pending",
+                    }
+                )
+                .eq("id", invitation_id)
+                .eq("hospital_id", hospital_id)
+                .execute()
+            )
+        except Exception:
+            upd = (
+                self.sb.table("invitations")
+                .update({"token": token_hash, "status": "pending"})
+                .eq("id", invitation_id)
+                .eq("hospital_id", hospital_id)
+                .execute()
+            )
+        return self._invitation_to_model(upd.data[0], raw_token=raw_token)
+
+    def inspect_invitation(self, raw_token: str) -> dict:
+        if not raw_token or len(raw_token.strip()) < 16:
+            return {"valid": False, "status": "invalid", "error": "Invalid or missing invitation token."}
+        row = self._find_invitation_by_token(raw_token.strip())
+        if not row:
+            return {"valid": False, "status": "invalid", "error": "Invitation not found or link is invalid."}
+
+        model = self._invitation_to_model(row)
+        hosp_res = self.sb.table("hospitals").select("name").eq("id", row["hospital_id"]).limit(1).execute()
+        hospital_name = hosp_res.data[0]["name"] if hosp_res.data else "Hospital Workspace"
+
+        error = None
+        valid = model.status == "pending"
+        if model.status == "revoked":
+            error = "This invitation has been revoked by a workspace administrator."
+        elif model.status == "accepted":
+            error = "This invitation has already been accepted."
+        elif model.status == "expired":
+            error = "This invitation has expired. Ask your administrator to send a new invitation."
+
+        return {
+            "valid": valid,
+            "status": model.status,
+            "hospital_id": model.hospital_id,
+            "hospital_name": hospital_name,
+            "email": model.email,
+            "role": model.role.value,
+            "department": model.department.value,
+            "invited_by_name": model.invited_by_name,
+            "expires_at": model.expires_at,
+            "error": error,
+        }
+
+    def accept_invitation(self, token: str, identity: AuthIdentity) -> dict:
+        if not identity.email_verified:
+            raise PermissionError("Please verify your email address before accepting this invitation.")
+        inv = self._find_invitation_by_token(token.strip())
+        if not inv:
+            raise ValueError("Invitation not found or link is invalid.")
+
+        model = self._invitation_to_model(inv)
+        if inv["email"].lower() != identity.email.lower():
+            raise PermissionError(
+                f"This invitation was issued to {inv['email']}. You are currently signed in as {identity.email}."
+            )
+        if model.status == "revoked":
+            raise ValueError("This invitation has been revoked.")
+        if model.status == "expired":
+            raise ValueError("This invitation has expired. Ask your administrator to resend it.")
+        if model.status == "accepted":
+            if inv.get("accepted_user_id") == identity.user_id:
+                return {
+                    "hospital_id": inv["hospital_id"],
+                    "role": inv["role"],
+                    "department": inv["department"],
+                    "already_accepted": True,
+                }
+            raise ValueError("This invitation has already been accepted.")
+
+        existing = (
+            self.sb.table("memberships")
+            .select("*")
+            .eq("hospital_id", inv["hospital_id"])
+            .eq("user_id", identity.user_id)
+            .limit(1)
+            .execute()
+        )
+        if not existing.data:
+            self.sb.table("memberships").insert(
+                {
+                    "hospital_id": inv["hospital_id"],
+                    "user_id": identity.user_id,
+                    "display_name": identity.name,
+                    "email": identity.email,
+                    "role": inv["role"],
+                    "department": inv["department"],
+                    "status": "active",
+                }
+            ).execute()
+
+        now_iso = utc_now_iso()
+        try:
+            self.sb.table("invitations").update(
+                {
+                    "status": "accepted",
+                    "accepted_at": now_iso,
+                    "accepted_user_id": identity.user_id,
+                }
+            ).eq("id", inv["id"]).execute()
+        except Exception:
+            self.sb.table("invitations").update({"status": "accepted"}).eq("id", inv["id"]).execute()
+
         self.add_audit(
             hospital_id=inv["hospital_id"],
             actor_id=identity.user_id,
             actor_name=identity.name,
             actor_role=inv["role"],
             event_type="invitation_accepted",
-            summary=f"{identity.name} joined workspace as {inv['role']}",
+            summary=f"{identity.name} accepted invitation and joined as {inv['role']} ({inv['department']})",
         )
-        return {"hospital_id": inv["hospital_id"], "role": inv["role"]}
+        return {
+            "hospital_id": inv["hospital_id"],
+            "role": inv["role"],
+            "department": inv["department"],
+        }
 
     def revoke_invitation(self, hospital_id: str, invitation_id: str) -> None:
-        self.sb.table("invitations").update({"status": "revoked"}).eq("id", invitation_id).eq(
-            "hospital_id", hospital_id
-        ).execute()
+        now_iso = utc_now_iso()
+        try:
+            self.sb.table("invitations").update(
+                {"status": "revoked", "revoked_at": now_iso}
+            ).eq("id", invitation_id).eq("hospital_id", hospital_id).execute()
+        except Exception:
+            self.sb.table("invitations").update({"status": "revoked"}).eq("id", invitation_id).eq(
+                "hospital_id", hospital_id
+            ).execute()
 
     # ---------- Hospital & Team ----------
     def get_hospital(self, hospital_id: str) -> HospitalProfile:
@@ -448,6 +631,7 @@ class SupabaseStore:
                 department=DepartmentName(r["department"]),
                 designation=r.get("designation") or "",
                 status=r.get("status") or "active",
+                created_at=r.get("created_at"),
             )
             for r in (res.data or [])
         ]

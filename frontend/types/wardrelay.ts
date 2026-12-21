@@ -203,6 +203,7 @@ export interface TeamMember {
   department: DepartmentName;
   designation?: string;
   status: "active" | "disabled";
+  created_at?: string;
 }
 
 export interface HospitalProfile {
@@ -223,6 +224,9 @@ export interface InvitationItem {
   department: DepartmentName;
   invited_by_name: string;
   token: string;
-  status: "pending" | "accepted" | "revoked";
+  status: "pending" | "accepted" | "revoked" | "expired";
   created_at: string;
+  expires_at?: string | null;
+  accepted_at?: string | null;
+  revoked_at?: string | null;
 }

@@ -41,18 +41,22 @@ export default function SettingsPage() {
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<Role>("nurse");
   const [inviteDept, setInviteDept] = useState<DepartmentName>("Nursing");
+  const [inviteTokens, setInviteTokens] = useState<Record<string, string>>({});
+  const [selectedInvite, setSelectedInvite] = useState<InvitationItem | null>(null);
 
   // Password change
   const [newPassword, setNewPassword] = useState("");
 
   const isAdmin = role === "administrator";
+  const canViewTeam = isAdmin || role === "ward_coordinator";
   const canManageTeam = isAdmin && !isDemoSession;
+  const activeTab = !isAdmin ? "profile" : tab;
 
   const load = () => {
     Promise.all([
-      apiFetch<ChecklistRule[]>("/api/v1/settings/checklist-rules"),
-      apiFetch<TeamMember[]>("/api/v1/settings/team"),
-      apiFetch<HospitalProfile>("/api/v1/settings/hospital"),
+      isAdmin ? apiFetch<ChecklistRule[]>("/api/v1/settings/checklist-rules") : Promise.resolve([]),
+      canViewTeam ? apiFetch<TeamMember[]>("/api/v1/settings/team") : Promise.resolve([]),
+      isAdmin ? apiFetch<HospitalProfile>("/api/v1/settings/hospital") : Promise.resolve(null),
       canManageTeam ? apiFetch<InvitationItem[]>("/api/v1/settings/invitations") : Promise.resolve([]),
     ])
       .then(([r, m, h, invs]) => {
@@ -169,7 +173,7 @@ export default function SettingsPage() {
       return;
     }
     try {
-      await apiFetch("/api/v1/settings/invitations", {
+      const created = await apiFetch<InvitationItem>("/api/v1/settings/invitations", {
         method: "POST",
         body: JSON.stringify({
           email: inviteEmail.trim(),
@@ -177,11 +181,66 @@ export default function SettingsPage() {
           department: inviteDept,
         }),
       });
-      toast(`Invitation created for ${inviteEmail}.`, "success");
+      if (created.token) {
+        setInviteTokens((prev) => ({ ...prev, [created.id]: created.token }));
+      }
+      toast(`Invitation created for ${inviteEmail.trim()}. Use Copy link to share.`, "success");
       setInviteEmail("");
       load();
     } catch (err) {
       toast(err instanceof Error ? err.message : "Could not send invitation", "error");
+    }
+  };
+
+  const handleCopyInviteLink = async (inv: InvitationItem) => {
+    try {
+      let rawToken = inviteTokens[inv.id] || inv.token;
+      if (!rawToken) {
+        const refreshed = await apiFetch<InvitationItem>(
+          `/api/v1/settings/invitations/${inv.id}/resend`,
+          { method: "POST" }
+        );
+        rawToken = refreshed.token;
+        if (rawToken) {
+          setInviteTokens((prev) => ({ ...prev, [inv.id]: rawToken }));
+        }
+        load();
+      }
+      const inviteUrl = `${window.location.origin}/invite/accept?token=${encodeURIComponent(rawToken)}`;
+      if (!navigator.clipboard) {
+        toast("Clipboard access is unavailable in this browser.", "error");
+        return;
+      }
+      await navigator.clipboard.writeText(inviteUrl);
+      toast(`Invitation link copied for ${inv.email}.`, "success");
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Could not copy invitation link.", "error");
+    }
+  };
+
+  const handleResendInvite = async (inv: InvitationItem) => {
+    try {
+      const refreshed = await apiFetch<InvitationItem>(
+        `/api/v1/settings/invitations/${inv.id}/resend`,
+        { method: "POST" }
+      );
+      if (refreshed.token) {
+        setInviteTokens((prev) => ({ ...prev, [inv.id]: refreshed.token }));
+      }
+      toast(`Invitation refreshed for ${inv.email} (72h expiry).`, "success");
+      load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Could not resend invitation.", "error");
+    }
+  };
+
+  const handleRevokeInvite = async (inv: InvitationItem) => {
+    try {
+      await apiFetch(`/api/v1/settings/invitations/${inv.id}/revoke`, { method: "POST" });
+      toast(`Invitation revoked for ${inv.email}.`, "info");
+      load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Could not revoke invitation.", "error");
     }
   };
 
@@ -234,19 +293,21 @@ export default function SettingsPage() {
 
       <div className="flex flex-wrap gap-1 border-b border-[#E3ECE9]">
         {(
-          [
-            { id: "rules", label: "Checklist rules" },
-            { id: "team", label: "Team & Invitations" },
-            { id: "hospital", label: "Hospital profile" },
-            { id: "profile", label: "My profile" },
-          ] as const
+          isAdmin
+            ? ([
+                { id: "rules", label: "Checklist rules" },
+                { id: "team", label: "Team & Invitations" },
+                { id: "hospital", label: "Hospital profile" },
+                { id: "profile", label: "My profile" },
+              ] as const)
+            : ([{ id: "profile", label: "My profile" }] as const)
         ).map((t) => (
           <button
             key={t.id}
             type="button"
             onClick={() => setTab(t.id)}
             className={`px-4 py-2.5 text-sm font-medium border-b-2 ${
-              tab === t.id
+              activeTab === t.id
                 ? "border-[#147D78] text-[#105F5B]"
                 : "border-transparent text-[#718389] hover:text-[#192F36]"
             }`}
@@ -258,7 +319,7 @@ export default function SettingsPage() {
 
       {loading ? (
         <SkeletonBlock className="h-64" />
-      ) : tab === "rules" ? (
+      ) : activeTab === "rules" ? (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           <Card className="lg:col-span-7 p-5 space-y-3">
             <h2 className="text-base font-semibold text-[#192F36]">
@@ -385,7 +446,7 @@ export default function SettingsPage() {
             </form>
           </Card>
         </div>
-      ) : tab === "team" ? (
+      ) : activeTab === "team" ? (
         <div className="space-y-5">
           {isDemoSession && (
             <Card className="p-4 border-amber-200 bg-amber-50/70 text-xs text-amber-900">
@@ -458,6 +519,7 @@ export default function SettingsPage() {
                     <th className="py-3 px-4">Email</th>
                     <th className="py-3 px-4">Department</th>
                     <th className="py-3 px-4">Role</th>
+                    <th className="py-3 px-4">Joined</th>
                     <th className="py-3 px-4 text-right">Status</th>
                   </tr>
                 </thead>
@@ -481,6 +543,9 @@ export default function SettingsPage() {
                           ))}
                         </select>
                       </td>
+                      <td className="py-3 px-4 text-xs text-[#718389]">
+                        {m.created_at ? new Date(m.created_at).toLocaleDateString() : "—"}
+                      </td>
                       <td className="py-3 px-4 text-right space-x-2">
                         <StatusChip status={m.status === "active" ? "active" : "blocked"} label={m.status} />
                         {canManageTeam && m.user_id !== user?.user_id && (
@@ -501,38 +566,98 @@ export default function SettingsPage() {
           </Card>
 
           {canManageTeam && invitations.length > 0 && (
-            <Card className="p-5 space-y-2.5">
+            <Card className="p-5 space-y-3">
               <h3 className="text-sm font-semibold text-[#192F36]">Invitations</h3>
               {invitations.map((inv) => (
                 <div
                   key={inv.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E3ECE9] p-3 text-xs"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E3ECE9] p-3.5 text-xs"
                 >
-                  <div>
-                    <strong>{inv.email}</strong> • {ROLE_META[inv.role]?.label} ({inv.department})
+                  <div className="space-y-0.5">
+                    <div>
+                      <strong>{inv.email}</strong> • {ROLE_META[inv.role]?.label} ({inv.department})
+                    </div>
+                    <div className="text-[11px] text-[#718389]">
+                      Invited by {inv.invited_by_name} • Created{" "}
+                      {new Date(inv.created_at).toLocaleDateString()}
+                      {inv.expires_at
+                        ? ` • Expires ${new Date(inv.expires_at).toLocaleDateString()}`
+                        : ""}
+                    </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <StatusChip status={inv.status === "accepted" ? "confirmed" : inv.status === "revoked" ? "blocked" : "pending"} label={inv.status} />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <StatusChip
+                      status={
+                        inv.status === "accepted"
+                          ? "confirmed"
+                          : inv.status === "revoked" || inv.status === "expired"
+                          ? "blocked"
+                          : "pending"
+                      }
+                      label={inv.status}
+                    />
                     {inv.status === "pending" && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyInviteLink(inv)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#E3ECE9] bg-white hover:bg-[#F0F8F5] px-2.5 py-1 font-medium text-[#192F36]"
+                        >
+                          <Copy className="h-3 w-3" />
+                          <span>Copy link</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleResendInvite(inv)}
+                          className="rounded-lg border border-[#E3ECE9] bg-white hover:bg-[#F4F7F6] px-2.5 py-1 font-medium text-[#192F36]"
+                        >
+                          Resend
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleRevokeInvite(inv)}
+                          className="rounded-lg border border-red-200 bg-white hover:bg-red-50 px-2.5 py-1 font-medium text-red-700"
+                        >
+                          Revoke
+                        </button>
+                      </>
+                    )}
+                    {inv.status === "expired" && (
                       <button
                         type="button"
-                        onClick={() => {
-                          navigator.clipboard?.writeText(`${window.location.origin}/signup`);
-                          toast("Signup link copied. Share with colleague to accept after login.", "info");
-                        }}
-                        className="inline-flex items-center gap-1 rounded-lg border border-[#E3ECE9] px-2 py-1"
+                        onClick={() => void handleResendInvite(inv)}
+                        className="rounded-lg border border-[#E3ECE9] bg-white hover:bg-[#F0F8F5] px-2.5 py-1 font-medium text-[#147D78]"
                       >
-                        <Copy className="h-3 w-3" />
-                        <span>Copy link</span>
+                        Resend
                       </button>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => setSelectedInvite(selectedInvite?.id === inv.id ? null : inv)}
+                      className="rounded-lg px-2 py-1 text-[#718389] hover:text-[#192F36]"
+                    >
+                      {selectedInvite?.id === inv.id ? "Hide details" : "Details"}
+                    </button>
                   </div>
+                  {selectedInvite?.id === inv.id && (
+                    <div className="w-full mt-2 rounded-lg bg-[#F4F7F6] p-3 text-[11px] text-[#718389] flex flex-wrap gap-4">
+                      <span>Status: <strong className="text-[#192F36]">{inv.status}</strong></span>
+                      <span>Invited by: <strong className="text-[#192F36]">{inv.invited_by_name}</strong></span>
+                      <span>Created: <strong className="text-[#192F36]">{new Date(inv.created_at).toLocaleString()}</strong></span>
+                      {inv.expires_at && (
+                        <span>Expires: <strong className="text-[#192F36]">{new Date(inv.expires_at).toLocaleString()}</strong></span>
+                      )}
+                      {inv.accepted_at && (
+                        <span>Accepted: <strong className="text-[#192F36]">{new Date(inv.accepted_at).toLocaleString()}</strong></span>
+                      )}
+                    </div>
+                  )}
                 </div>
               ))}
             </Card>
           )}
         </div>
-      ) : tab === "hospital" && hospital ? (
+      ) : activeTab === "hospital" && hospital ? (
         <Card className="p-6 max-w-2xl">
           <form onSubmit={handleSaveHospital} className="space-y-4">
             <h2 className="text-base font-semibold text-[#192F36]">Hospital profile</h2>

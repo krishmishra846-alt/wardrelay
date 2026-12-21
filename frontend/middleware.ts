@@ -37,7 +37,6 @@ export async function middleware(request: NextRequest) {
 
   const isAppRoute = pathname.startsWith("/app");
   const isOnboarding = pathname.startsWith("/onboarding");
-  const isAuthPage = pathname === "/login" || pathname === "/signup";
 
   if (!user && isOnboarding) {
     return NextResponse.redirect(new URL("/login", request.url));
@@ -49,13 +48,9 @@ export async function middleware(request: NextRequest) {
     return NextResponse.redirect(loginUrl);
   }
 
-  if (user && isAuthPage) {
-    return NextResponse.redirect(new URL("/app/dashboard", request.url));
-  }
-
   return response;
 }
 
 export const config = {
-  matcher: ["/app/:path*", "/onboarding", "/login", "/signup"],
+  matcher: ["/app/:path*", "/onboarding"],
 };

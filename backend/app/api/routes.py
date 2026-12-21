@@ -26,6 +26,7 @@ from app.core.permissions import (
     require_checklist_confirmation,
     require_clinician_review,
     require_document_upload,
+    require_roles,
     require_task_assignment,
     require_task_update,
 )
@@ -463,6 +464,14 @@ def complete_onboarding(
         raise HTTPException(status_code=409, detail=str(exc))
 
 
+@router.get("/invitations/inspect")
+def inspect_invitation(
+    token: str = Query(..., min_length=1),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    return store.inspect_invitation(token)
+
+
 @router.post("/invitations/{token}/accept")
 def accept_invitation(
     token: str,
@@ -474,7 +483,9 @@ def accept_invitation(
     try:
         return store.accept_invitation(token, identity)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+        msg = str(exc).lower()
+        code = 410 if ("expired" in msg or "revoked" in msg) else 409 if "already" in msg else 404
+        raise HTTPException(status_code=code, detail=str(exc))
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
 
@@ -1783,6 +1794,8 @@ def get_team_members(
             )
             for mid, name, email, role, dept, desig in demo_roster
         ]
+    if not user.is_demo:
+        require_roles(user, [Role.administrator, Role.ward_coordinator], "view workspace team members")
     return store.list_members(user.hospital_id)
 
 
@@ -1837,14 +1850,17 @@ def create_invitation(
     store: SupabaseStore = Depends(get_supabase_store),
 ):
     require_admin(user, "invite team members")
-    inv = store.create_invitation(
-        hospital_id=user.hospital_id,
-        invited_by=user.user_id,
-        invited_by_name=user.name,
-        email=payload.email,
-        role=payload.role,
-        department=payload.department,
-    )
+    try:
+        inv = store.create_invitation(
+            hospital_id=user.hospital_id,
+            invited_by=user.user_id,
+            invited_by_name=user.name,
+            email=payload.email,
+            role=payload.role,
+            department=payload.department,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     store.add_audit(
         hospital_id=user.hospital_id,
         actor_id=user.user_id,
@@ -1852,6 +1868,29 @@ def create_invitation(
         actor_role=user.role.value,
         event_type="invitation_sent",
         summary=f"Invited {inv.email} as {inv.role.value} ({inv.department.value})",
+    )
+    return inv
+
+
+@router.post("/settings/invitations/{invitation_id}/resend", response_model=InvitationItem)
+def resend_invitation(
+    invitation_id: str,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    require_admin(user, "resend invitations")
+    try:
+        inv = store.resend_invitation(user.hospital_id, invitation_id)
+    except ValueError as exc:
+        msg = str(exc).lower()
+        raise HTTPException(status_code=404 if "not found" in msg else 409, detail=str(exc))
+    store.add_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="invitation_resent",
+        summary=f"Resent invitation to {inv.email} ({inv.role.value})",
     )
     return inv
 

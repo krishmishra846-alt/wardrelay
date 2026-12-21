@@ -138,7 +138,14 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
     const t = setTimeout(() => {
       void loadIdentity();
     }, 0);
-    return () => clearTimeout(t);
+    const supabase = getSupabaseBrowserClient();
+    const sub = supabase?.auth.onAuthStateChange((_event) => {
+      void loadIdentity();
+    });
+    return () => {
+      clearTimeout(t);
+      sub?.data.subscription.unsubscribe();
+    };
   }, [loadIdentity]);
 
   const switchDemoRole = useCallback(
@@ -178,8 +185,9 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
     }
     const supabase = getSupabaseBrowserClient();
     if (supabase) {
-      await supabase.auth.signOut();
+      await supabase.auth.signOut({ scope: "local" });
     }
+    clearDemoToken();
     setUser(null);
     router.replace("/login");
   }, [isDemoSession, exitDemoSession, router]);

@@ -444,7 +444,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       </div>
                     )}
                     <ul className="space-y-0.5">
-                      {group.items.map((item) => {
+                      {group.items
+                        .filter((item) => {
+                          if (item.href === "/app/approvals") {
+                            return role === "administrator" || role === "ward_coordinator" || role === "clinician";
+                          }
+                          if (item.href === "/app/audit" || item.href === "/app/analytics") {
+                            return role === "administrator" || role === "ward_coordinator" || role === "clinician";
+                          }
+                          return true;
+                        })
+                        .map((item) => {
                         const Icon = item.icon;
                         const active =
                           pathname === item.href ||
