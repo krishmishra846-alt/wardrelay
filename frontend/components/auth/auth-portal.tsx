@@ -133,12 +133,42 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
         await refreshSession();
         toast("Account created. Complete hospital onboarding.", "success");
         router.push("/onboarding");
+      } else if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+        setErrorMsg(
+          "An account with this email already exists. Sign in, reset your password, or use Resend verification if it was never confirmed."
+        );
+        setVerificationSent(true);
       } else {
         setVerificationSent(true);
         toast("Verification email sent. Check your inbox.", "success");
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Registration failed.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    setErrorMsg(null);
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase || !signupEmail.includes("@")) return;
+    setLoading(true);
+    try {
+      const { error } = await supabase.auth.resend({
+        type: "signup",
+        email: signupEmail.trim(),
+        options: {
+          emailRedirectTo: `${window.location.origin}/auth/callback?next=/onboarding`,
+        },
+      });
+      if (error) {
+        setErrorMsg(error.message);
+      } else {
+        toast("Verification email re-sent. Check your inbox or spam folder.", "success");
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Could not resend verification email.");
     } finally {
       setLoading(false);
     }
@@ -235,16 +265,35 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
                   We sent a verification link to <strong>{signupEmail}</strong>. Open the link to
                   verify your email and continue to hospital workspace onboarding.
                 </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setVerificationSent(false);
-                    switchMode("signin");
-                  }}
-                  className="rounded-xl bg-[#147D78] hover:bg-[#105F5B] px-4 py-2.5 text-sm font-semibold text-white"
-                >
-                  Return to Sign in
-                </button>
+                <p className="text-xs text-emerald-900/75">
+                  Didn&apos;t receive it? Check Spam/Promotions. Note: Supabase&apos;s default built-in
+                  mailer is limited to 2 emails/hour unless custom SMTP is configured.
+                </p>
+                {errorMsg && (
+                  <p className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                    {errorMsg}
+                  </p>
+                )}
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={handleResendVerification}
+                    className="rounded-xl border border-[#147D78] bg-white hover:bg-[#F0F8F5] px-4 py-2.5 text-sm font-semibold text-[#105F5B] disabled:opacity-50"
+                  >
+                    {loading ? "Sending..." : "Resend verification email"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVerificationSent(false);
+                      switchMode("signin");
+                    }}
+                    className="rounded-xl bg-[#147D78] hover:bg-[#105F5B] px-4 py-2.5 text-sm font-semibold text-white"
+                  >
+                    Return to Sign in
+                  </button>
+                </div>
               </div>
             ) : (
               <div>
