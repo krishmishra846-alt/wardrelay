@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -8,6 +8,10 @@ import {
   BarChart3,
   Bell,
   CheckSquare,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   ClipboardCheck,
   Compass,
   FileText,
@@ -15,8 +19,8 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
-  PanelLeftClose,
-  PanelLeftOpen,
+  Moon,
+  Plus,
   RotateCcw,
   Search,
   Send,
@@ -24,6 +28,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Sun,
   X,
 } from "lucide-react";
 import { ROLE_META, useRole } from "@/components/providers/role-provider";
@@ -92,12 +97,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   } = useRole();
 
   const [collapsed, setCollapsed] = useState(false);
+  const [sidebarView, setSidebarView] = useState<"nav" | "alerts">("nav");
+  const [casesTreeOpen, setCasesTreeOpen] = useState(true);
+  const [darkGlass, setDarkGlass] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifData, setNotifData] = useState<NotificationSummary["needs_attention"] | null>(null);
   const [casesList, setCasesList] = useState<DischargeCase[]>([]);
+  const topSearchInputRef = useRef<HTMLInputElement | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [copilotPrompt, setCopilotPrompt] = useState("");
   const [copilotLoading, setCopilotLoading] = useState(false);
@@ -132,11 +141,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        topSearchInputRef.current?.focus();
+      }
       if (e.key === "Escape") {
         setCopilotOpen(false);
         setNotifOpen(false);
         setProfileMenuOpen(false);
         setMobileNavOpen(false);
+        setSidebarView("nav");
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -205,156 +219,471 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const renderSidebar = (isMobile = false) => {
     const isCompact = !isMobile && collapsed;
+    const isDark = darkGlass;
+    const surfaceCls = isDark ? "glass-sidebar-dark text-white" : "glass-sidebar-light text-[#192F36]";
+    const mutedCls = isDark ? "text-white/55" : "text-[#718389]";
+    const itemDefaultCls = isDark
+      ? "text-white/80 hover:bg-white/10 hover:text-white"
+      : "text-[#192F36]/80 hover:bg-[#F0F8F5] hover:text-[#192F36]";
+    const itemActiveCls = isDark
+      ? "bg-white/16 text-white border border-white/20 shadow-[0_4px_14px_rgba(0,0,0,0.22)]"
+      : "bg-[#E7F4F0] text-[#105F5B] border border-[#147D78]/20 shadow-[0_2px_8px_rgba(20,125,120,0.08)]";
+
+    const getBadgeForHref = (href: string): number => {
+      if (href === "/app/tasks") return notifData?.overdue_tasks || 0;
+      if (href === "/app/documents") return notifData?.documents_needing_review || 0;
+      return 0;
+    };
+
     return (
       <div
-        className={`flex h-full flex-col justify-between bg-white border-r border-[#E3ECE9] transition-all duration-200 ${
-          isCompact ? "w-[72px]" : "w-64"
+        className={`relative flex h-full flex-col justify-between transition-[width,border-radius,background-color,box-shadow] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${surfaceCls} ${
+          isCompact ? "w-[68px] rounded-[34px]" : "w-[264px] rounded-[28px]"
         }`}
       >
-        <div>
-          <div className="flex items-center justify-between px-4 py-4 border-b border-[#E3ECE9]">
-            <Link href="/app/dashboard" className="flex items-center gap-2.5 min-w-0">
-              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#147D78] text-white font-bold text-base shrink-0">
-                W
-              </div>
-              {!isCompact && (
-                <div className="min-w-0">
-                  <div className="text-sm font-semibold text-[#192F36] leading-tight truncate">
-                    WardRelay
-                  </div>
-                  <div className="text-[11px] font-medium tracking-wider text-[#718389]">
-                    HOSPITAL OPS
-                  </div>
-                </div>
-              )}
-            </Link>
-            {!isMobile && (
-              <button
-                type="button"
-                onClick={() => setCollapsed((v) => !v)}
-                aria-label={isCompact ? "Expand sidebar" : "Collapse sidebar"}
-                title={isCompact ? "Expand sidebar" : "Collapse sidebar"}
-                className="rounded-lg p-1.5 text-[#718389] hover:bg-[#F0F8F5] hover:text-[#192F36] transition-colors"
+        {!isMobile && (
+          <div className="group/toggle absolute -right-3.5 top-6 z-30">
+            <button
+              type="button"
+              onClick={() => {
+                setCollapsed((v) => !v);
+                setSidebarView("nav");
+              }}
+              aria-label={isCompact ? "Expand sidebar" : "Collapse sidebar"}
+              className={`flex h-7 w-7 items-center justify-center rounded-full border shadow-md transition-transform duration-150 hover:scale-105 active:scale-95 ${
+                isDark
+                  ? "bg-[#283137] border-white/20 text-white"
+                  : "bg-white border-[#E3ECE9] text-[#192F36]"
+              }`}
+            >
+              {isCompact ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronLeft className="h-3.5 w-3.5" />}
+            </button>
+            {isCompact && (
+              <span
+                className={`pointer-events-none absolute left-9 top-1/2 -translate-y-1/2 whitespace-nowrap rounded-xl px-2.5 py-1 text-[11px] font-medium shadow-md opacity-0 translate-x-1 group-hover/toggle:opacity-100 group-hover/toggle:translate-x-0 transition-all duration-150 ${
+                  isDark ? "bg-[#242C31] text-white border border-white/15" : "bg-white text-[#192F36] border border-[#E3ECE9]"
+                }`}
               >
-                {isCompact ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
-              </button>
+                Expand
+              </span>
             )}
           </div>
+        )}
 
-          {!isCompact && (
-            <div className="px-4 py-3">
-              <div className="rounded-xl border border-[#E3ECE9] bg-[#F4F7F6] px-3 py-2.5 flex items-center gap-2.5">
-                <span className="h-2.5 w-2.5 rounded-full bg-[#147D78] shrink-0" />
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-[#192F36] truncate">
-                    {user.hospital_name}
+        {sidebarView === "alerts" && !isCompact ? (
+          <div key="alerts" className="flex flex-1 flex-col justify-between p-3.5 animate-panel-in min-h-0">
+            <div className="min-h-0 flex flex-col">
+              <div className="flex items-center justify-between gap-2 pb-3 border-b border-current/10">
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setSidebarView("nav")}
+                    aria-label="Back to navigation"
+                    className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                      isDark ? "border-white/15 hover:bg-white/10" : "border-[#E3ECE9] hover:bg-[#F4F7F6]"
+                    }`}
+                  >
+                    <ChevronLeft className="h-4 w-4" />
+                  </button>
+                  <div>
+                    <div className="text-sm font-semibold leading-tight">Alerts</div>
+                    <div className={`text-[11px] ${mutedCls}`}>
+                      {totalNotifs > 0 ? `${totalNotifs} needing attention` : "All caught up"}
+                    </div>
                   </div>
-                  <div className="text-[11px] text-[#718389]">{user.department}</div>
                 </div>
               </div>
-            </div>
-          )}
 
-          <nav aria-label="Primary navigation" className="px-3 space-y-5 mt-2">
-            {NAV_GROUPS.map((group) => (
-              <div key={group.label}>
-                {!isCompact && (
-                  <div className="px-3 mb-1.5 text-[11px] font-semibold tracking-wider text-[#718389]">
-                    {group.label}
+              <div className="mt-3 space-y-1.5 overflow-y-auto pr-0.5 flex-1">
+                {notifData?.overdue_items?.map((t) => (
+                  <Link
+                    key={t.id}
+                    href="/app/tasks"
+                    onClick={() => setMobileNavOpen(false)}
+                    className={`flex items-center gap-2.5 rounded-2xl p-2.5 transition-colors ${
+                      isDark ? "hover:bg-white/10" : "hover:bg-[#F0F8F5]"
+                    }`}
+                  >
+                    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-red-500/90 text-xs font-bold text-white">
+                      {t.department.slice(0, 1)}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-semibold truncate">{t.title}</div>
+                      <div className={`text-[11px] truncate ${mutedCls}`}>
+                        {t.case_code} • Overdue
+                      </div>
+                    </div>
+                    <span className="h-2 w-2 rounded-full bg-red-500 shrink-0" />
+                  </Link>
+                ))}
+                {notifData?.review_docs?.map((d) => (
+                  <Link
+                    key={d.id}
+                    href={`/app/documents/${d.id}/review`}
+                    onClick={() => setMobileNavOpen(false)}
+                    className={`flex items-center gap-2.5 rounded-2xl p-2.5 transition-colors ${
+                      isDark ? "hover:bg-white/10" : "hover:bg-[#F0F8F5]"
+                    }`}
+                  >
+                    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-amber-500/90 text-xs font-bold text-white">
+                      D
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-semibold truncate">{d.filename}</div>
+                      <div className={`text-[11px] truncate ${mutedCls}`}>
+                        Needs human review
+                      </div>
+                    </div>
+                    <span className="h-2 w-2 rounded-full bg-amber-400 shrink-0" />
+                  </Link>
+                ))}
+                {totalNotifs === 0 && (
+                  <div className={`py-8 text-center text-xs ${mutedCls}`}>
+                    All caught up — no overdue tasks or unreviewed documents.
                   </div>
                 )}
-                <ul className="space-y-0.5">
-                  {group.items.map((item) => {
-                    const Icon = item.icon;
-                    const active =
-                      pathname === item.href ||
-                      (item.href !== "/app/dashboard" && pathname.startsWith(item.href));
-                    return (
-                      <li key={item.href}>
-                        <Link
-                          href={item.href}
-                          title={isCompact ? item.label : undefined}
-                          onClick={() => setMobileNavOpen(false)}
-                          className={`flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition-all duration-150 min-h-[40px] ${
-                            isCompact ? "justify-center px-2" : ""
-                          } ${
-                            active
-                              ? "bg-[#E7F4F0] text-[#105F5B] shadow-[inset_3px_0_0_#147D78]"
-                              : "text-[#192F36]/80 hover:bg-[#F0F8F5] hover:text-[#192F36]"
-                          }`}
-                        >
-                          <Icon
-                            className={`h-4 w-4 shrink-0 ${
-                              active ? "text-[#147D78]" : "text-[#718389]"
-                            }`}
-                          />
-                          {!isCompact && <span>{item.label}</span>}
-                        </Link>
-                      </li>
-                    );
-                  })}
-                </ul>
               </div>
-            ))}
-          </nav>
-        </div>
-
-        <div className="border-t border-[#E3ECE9] p-3">
-          <Link
-            href="/app/settings"
-            title={isCompact ? `${user.name} (${ROLE_META[role]?.label})` : undefined}
-            className={`flex items-center gap-2.5 rounded-xl px-2 py-2 hover:bg-[#F4F7F6] transition-colors ${
-              isCompact ? "justify-center" : ""
-            }`}
-          >
-            <div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#E7F4F0] text-xs font-semibold text-[#105F5B] shrink-0">
-              {user.name.slice(0, 1).toUpperCase()}
             </div>
-            {!isCompact && (
-              <div className="min-w-0 flex-1">
-                <div className="text-xs font-semibold text-[#192F36] truncate">{user.name}</div>
-                <div className="text-[11px] text-[#718389] truncate">
-                  {ROLE_META[role]?.label || role}
-                </div>
+
+            <div className="pt-3 space-y-2 border-t border-current/10">
+              <Link
+                href="/app/cases/new"
+                onClick={() => setMobileNavOpen(false)}
+                className="flex w-full items-center justify-center gap-1.5 rounded-full bg-[#147D78] hover:bg-[#105F5B] py-2.5 text-xs font-semibold text-white shadow-sm transition-transform active:scale-[0.98]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>New discharge case</span>
+              </Link>
+              <div className={`text-center text-[10px] ${mutedCls}`}>
+                Synced with your live workspace
               </div>
-            )}
-          </Link>
-        </div>
+            </div>
+          </div>
+        ) : (
+          <div key="nav" className="flex flex-1 flex-col justify-between min-h-0 animate-panel-in">
+            <div className="flex flex-col min-h-0">
+              {/* Brand header */}
+              <div className={`flex items-center px-3.5 pt-4 pb-3 ${isCompact ? "justify-center" : "gap-2.5"}`}>
+                <Link href="/app/dashboard" className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[#147D78] text-white font-bold text-sm shrink-0 shadow-xs">
+                    W
+                  </div>
+                  {!isCompact && (
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold leading-tight truncate">WardRelay</div>
+                      <div className={`text-[11px] truncate ${mutedCls}`}>{user.hospital_name}</div>
+                    </div>
+                  )}
+                </Link>
+              </div>
+
+              {/* Search pill */}
+              <div className="px-3 pb-3">
+                {isCompact ? (
+                  <div className="group/item relative flex justify-center">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCollapsed(false);
+                        setTimeout(() => topSearchInputRef.current?.focus(), 120);
+                      }}
+                      aria-label="Search"
+                      className={`flex h-10 w-10 items-center justify-center rounded-full border transition-colors ${
+                        isDark
+                          ? "bg-white/10 border-white/15 text-white/80 hover:bg-white/15"
+                          : "bg-[#F4F7F6] border-[#E3ECE9] text-[#718389] hover:text-[#192F36]"
+                      }`}
+                    >
+                      <Search className="h-4 w-4" />
+                    </button>
+                    <span
+                      className={`pointer-events-none absolute left-[calc(100%+12px)] top-1/2 -translate-y-1/2 whitespace-nowrap rounded-xl px-2.5 py-1 text-[11px] font-medium shadow-md opacity-0 translate-x-1 group-hover/item:opacity-100 group-hover/item:translate-x-0 transition-all duration-150 ${
+                        isDark ? "bg-[#242C31] text-white border border-white/15" : "bg-white text-[#192F36] border border-[#E3ECE9]"
+                      }`}
+                    >
+                      Search
+                    </span>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => topSearchInputRef.current?.focus()}
+                    className={`flex w-full items-center justify-between rounded-full border px-3.5 py-2 text-xs transition-colors ${
+                      isDark
+                        ? "bg-white/8 border-white/12 text-white/65 hover:bg-white/12"
+                        : "bg-[#F4F7F6]/90 border-[#E3ECE9] text-[#718389] hover:border-[#147D78]/40"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <Search className="h-3.5 w-3.5" />
+                      <span>Search cases...</span>
+                    </span>
+                    <kbd
+                      className={`rounded-md border px-1.5 py-0.5 text-[10px] font-mono ${
+                        isDark ? "border-white/15 bg-white/10 text-white/75" : "border-[#E3ECE9] bg-white text-[#718389]"
+                      }`}
+                    >
+                      ⌘K
+                    </kbd>
+                  </button>
+                )}
+              </div>
+
+              {/* Navigation groups */}
+              <nav aria-label="Primary navigation" className="flex-1 overflow-y-auto px-2.5 space-y-4">
+                {NAV_GROUPS.map((group) => (
+                  <div key={group.label}>
+                    {!isCompact && (
+                      <div className={`px-3 mb-1 text-[10px] font-semibold tracking-widest uppercase ${mutedCls}`}>
+                        {group.label}
+                      </div>
+                    )}
+                    <ul className="space-y-0.5">
+                      {group.items.map((item) => {
+                        const Icon = item.icon;
+                        const active =
+                          pathname === item.href ||
+                          (item.href !== "/app/dashboard" && pathname.startsWith(item.href));
+                        const badgeCount = getBadgeForHref(item.href);
+                        const isCasesItem = item.href === "/app/cases";
+
+                        return (
+                          <li key={item.href} className="group/item relative">
+                            <div className="flex items-center">
+                              <Link
+                                href={item.href}
+                                onClick={() => setMobileNavOpen(false)}
+                                className={`flex flex-1 items-center gap-2.5 rounded-full px-3 py-2 text-[13px] font-medium transition-all duration-150 min-h-[38px] active:scale-[0.98] ${
+                                  isCompact ? "justify-center px-0 w-10 h-10 mx-auto" : ""
+                                } ${active ? itemActiveCls : itemDefaultCls}`}
+                              >
+                                <span className="relative flex items-center justify-center shrink-0">
+                                  <Icon className="h-4 w-4" />
+                                  {isCompact && badgeCount > 0 && (
+                                    <span className="absolute -top-1 -right-1 h-2 w-2 rounded-full bg-amber-500 ring-2 ring-white" />
+                                  )}
+                                </span>
+                                {!isCompact && <span className="flex-1 truncate">{item.label}</span>}
+                                {!isCompact && badgeCount > 0 && (
+                                  <span
+                                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                      isDark ? "bg-white/15 text-white" : "bg-[#147D78]/12 text-[#105F5B]"
+                                    }`}
+                                  >
+                                    {badgeCount}
+                                  </span>
+                                )}
+                              </Link>
+                              {!isCompact && isCasesItem && (
+                                <button
+                                  type="button"
+                                  aria-label="Toggle case filters"
+                                  onClick={() => setCasesTreeOpen((v) => !v)}
+                                  className={`mr-1 rounded-full p-1 transition-colors ${mutedCls} hover:text-current`}
+                                >
+                                  {casesTreeOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                                </button>
+                              )}
+                            </div>
+
+                            {!isCompact && isCasesItem && casesTreeOpen && (
+                              <ul
+                                className={`ml-5 mt-1 pl-3 border-l space-y-0.5 ${
+                                  isDark ? "border-white/15" : "border-[#E3ECE9]"
+                                }`}
+                              >
+                                {[
+                                  { label: "Blocked", href: "/app/cases?status=blocked", dot: "bg-red-500" },
+                                  { label: "Ready for review", href: "/app/cases?status=ready_for_human_review", dot: "bg-emerald-500" },
+                                ].map((sub) => (
+                                  <li key={sub.href}>
+                                    <Link
+                                      href={sub.href}
+                                      onClick={() => setMobileNavOpen(false)}
+                                      className={`flex items-center gap-2 rounded-full px-2.5 py-1.5 text-xs transition-colors ${itemDefaultCls}`}
+                                    >
+                                      <span className={`h-1.5 w-1.5 rounded-full ${sub.dot}`} />
+                                      <span>{sub.label}</span>
+                                    </Link>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+
+                            {isCompact && (
+                              <span
+                                className={`pointer-events-none absolute left-[calc(100%+12px)] top-1/2 -translate-y-1/2 z-40 flex items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1 text-[11px] font-medium shadow-md opacity-0 translate-x-1 group-hover/item:opacity-100 group-hover/item:translate-x-0 transition-all duration-150 ${
+                                  isDark ? "bg-[#242C31] text-white border border-white/15" : "bg-white text-[#192F36] border border-[#E3ECE9]"
+                                }`}
+                              >
+                                <span>{item.label}</span>
+                                {badgeCount > 0 && (
+                                  <span className="rounded-full bg-[#147D78] px-1.5 py-0.2 text-[10px] font-semibold text-white">
+                                    {badgeCount}
+                                  </span>
+                                )}
+                              </span>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                ))}
+
+                {/* In-sidebar Alerts drill-down trigger */}
+                <div className="pt-1">
+                  <div className="group/item relative">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isCompact) setCollapsed(false);
+                        setSidebarView("alerts");
+                      }}
+                      className={`flex w-full items-center gap-2.5 rounded-full px-3 py-2 text-[13px] font-medium transition-all duration-150 min-h-[38px] ${
+                        isCompact ? "justify-center px-0 w-10 h-10 mx-auto" : ""
+                      } ${itemDefaultCls}`}
+                    >
+                      <span className="relative flex items-center justify-center shrink-0">
+                        <Bell className="h-4 w-4" />
+                        {isCompact && totalNotifs > 0 && (
+                          <span className="absolute -top-1 -right-1 h-2 w-2 rounded-full bg-amber-500 ring-2 ring-white" />
+                        )}
+                      </span>
+                      {!isCompact && <span className="flex-1 text-left">Alerts</span>}
+                      {!isCompact && totalNotifs > 0 && (
+                        <span className="rounded-full bg-amber-400/90 px-2 py-0.5 text-[10px] font-bold text-[#192F36]">
+                          {totalNotifs}
+                        </span>
+                      )}
+                    </button>
+                    {isCompact && (
+                      <span
+                        className={`pointer-events-none absolute left-[calc(100%+12px)] top-1/2 -translate-y-1/2 z-40 flex items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1 text-[11px] font-medium shadow-md opacity-0 translate-x-1 group-hover/item:opacity-100 group-hover/item:translate-x-0 transition-all duration-150 ${
+                          isDark ? "bg-[#242C31] text-white border border-white/15" : "bg-white text-[#192F36] border border-[#E3ECE9]"
+                        }`}
+                      >
+                        <span>Alerts</span>
+                        {totalNotifs > 0 && (
+                          <span className="rounded-full bg-amber-400 px-1.5 text-[10px] font-bold text-[#192F36]">
+                            {totalNotifs}
+                          </span>
+                        )}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </nav>
+            </div>
+
+            {/* Bottom Night Mode toggle & Profile pill */}
+            <div className="p-2.5 space-y-2 border-t border-current/10">
+              {isCompact ? (
+                <div className="group/item relative flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() => setDarkGlass((v) => !v)}
+                    aria-label="Toggle dark glass sidebar"
+                    className={`flex h-9 w-9 items-center justify-center rounded-full transition-colors ${itemDefaultCls}`}
+                  >
+                    {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+                  </button>
+                  <span
+                    className={`pointer-events-none absolute left-[calc(100%+12px)] top-1/2 -translate-y-1/2 whitespace-nowrap rounded-xl px-2.5 py-1 text-[11px] font-medium shadow-md opacity-0 translate-x-1 group-hover/item:opacity-100 group-hover/item:translate-x-0 transition-all duration-150 ${
+                      isDark ? "bg-[#242C31] text-white border border-white/15" : "bg-white text-[#192F36] border border-[#E3ECE9]"
+                    }`}
+                  >
+                    {isDark ? "Light glass" : "Dark glass"}
+                  </span>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setDarkGlass((v) => !v)}
+                  className={`flex w-full items-center justify-between rounded-full px-3 py-1.5 text-xs font-medium transition-colors ${itemDefaultCls}`}
+                >
+                  <span className="flex items-center gap-2">
+                    <Moon className="h-3.5 w-3.5" />
+                    <span>Night mode</span>
+                  </span>
+                  <span
+                    className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+                      isDark ? "bg-[#147D78]" : "bg-[#D5E2DE]"
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                        isDark ? "translate-x-4.5" : "translate-x-1"
+                      }`}
+                    />
+                  </span>
+                </button>
+              )}
+
+              <Link
+                href="/app/settings"
+                title={isCompact ? `${user.name} (${ROLE_META[role]?.label})` : undefined}
+                className={`flex items-center gap-2.5 rounded-full px-2 py-1.5 transition-colors ${
+                  isCompact ? "justify-center" : ""
+                } ${itemDefaultCls}`}
+              >
+                <div className="relative flex h-8 w-8 items-center justify-center rounded-full bg-[#E7F4F0] text-xs font-semibold text-[#105F5B] shrink-0">
+                  {user.name.slice(0, 1).toUpperCase()}
+                  <span className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-emerald-500 ring-2 ring-white" />
+                </div>
+                {!isCompact && (
+                  <>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-semibold truncate">{user.name}</div>
+                      <div className={`text-[11px] truncate ${mutedCls}`}>
+                        {ROLE_META[role]?.label || role}
+                      </div>
+                    </div>
+                    <ChevronDown className={`h-3.5 w-3.5 shrink-0 ${mutedCls}`} />
+                  </>
+                )}
+              </Link>
+            </div>
+          </div>
+        )}
       </div>
     );
   };
 
   return (
     <div className="min-h-screen flex bg-[#F4F7F6] text-[#192F36]">
-      <aside className="hidden lg:block shrink-0 sticky top-0 h-screen">{renderSidebar(false)}</aside>
+      <aside className="hidden lg:block shrink-0 sticky top-0 h-screen p-3 pr-1 z-30">
+        {renderSidebar(false)}
+      </aside>
 
       {mobileNavOpen && (
-        <div className="fixed inset-0 z-50 flex lg:hidden">
-          <div className="fixed inset-0 bg-black/30" onClick={() => setMobileNavOpen(false)} />
+        <div className="fixed inset-0 z-50 flex lg:hidden p-3">
+          <div className="fixed inset-0 bg-black/30 backdrop-blur-xs" onClick={() => setMobileNavOpen(false)} />
           <div className="relative z-10 h-full">{renderSidebar(true)}</div>
         </div>
       )}
 
       <div className="flex-1 flex flex-col min-w-0 pb-16 lg:pb-0">
-        <header className="sticky top-0 z-30 border-b border-[#E3ECE9] bg-white/95 backdrop-blur-sm px-4 sm:px-6 py-3">
+        <header className="sticky top-0 z-20 border-b border-[#E3ECE9] bg-white/85 backdrop-blur-md px-4 sm:px-6 py-3">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 flex-1 max-w-md">
               <button
                 type="button"
                 onClick={() => setMobileNavOpen(true)}
-                className="lg:hidden min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-[#E3ECE9] text-[#192F36]"
+                className="lg:hidden min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full border border-[#E3ECE9] bg-white text-[#192F36]"
                 aria-label="Open navigation menu"
               >
                 <Menu className="h-5 w-5" />
               </button>
               <form onSubmit={handleGlobalSearch} className="relative flex-1">
-                <Search className="h-4 w-4 text-[#718389] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <Search className="h-4 w-4 text-[#718389] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
+                  ref={topSearchInputRef}
                   type="search"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search cases, patient code, ward..."
-                  className="w-full rounded-xl border border-[#E3ECE9] bg-[#F4F7F6] pl-9 pr-3 py-2 text-sm text-[#192F36] placeholder:text-[#718389] focus:outline-none focus:ring-2 focus:ring-[#147D78]"
+                  className="w-full rounded-full border border-[#E3ECE9] bg-[#F4F7F6] pl-9 pr-4 py-2 text-sm text-[#192F36] placeholder:text-[#718389] focus:outline-none focus:ring-2 focus:ring-[#147D78]"
                 />
               </form>
             </div>
