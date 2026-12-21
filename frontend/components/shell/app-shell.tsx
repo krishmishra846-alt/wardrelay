@@ -430,7 +430,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </div>
 
               {/* Navigation groups */}
-              <nav aria-label="Primary navigation" className="flex-1 overflow-y-auto px-2.5 space-y-4">
+              <nav
+                aria-label="Primary navigation"
+                className={`flex-1 px-2.5 space-y-4 ${isCompact ? "overflow-visible" : "overflow-y-auto"}`}
+              >
                 {NAV_GROUPS.map((group) => (
                   <div key={group.label}>
                     {!isCompact && (
