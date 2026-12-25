@@ -354,3 +354,435 @@ def test_factory_reset_guards_preview_backup_and_selective_deletion(monkeypatch)
     audit = get_migration_audit()
     assert audit["total_migrations"] == 7
     assert audit["obsolete_files_found"] == 0
+
+
+def test_gemini_client_init_strips_config_and_sets_timeout(monkeypatch):
+    from google import genai
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "gemini_api_key", "  AQ.testkey-for-strip-check-12345  ")
+    monkeypatch.setattr(settings, "gemini_model", "  gemini-3.5-flash-lite  ")
+
+    captured_init = {}
+    captured_call = {}
+
+    class DummyClient:
+        def __init__(self, *, api_key, http_options):
+            captured_init["api_key"] = api_key
+            captured_init["http_options"] = http_options
+            self.models = self
+
+        def generate_content(self, *, model, contents, config):
+            captured_call["model"] = model
+            return SimpleNamespace(
+                text=json.dumps(
+                    {
+                        "subject": "WardRelay Invite — Nurse",
+                        "body_template": "Welcome! {{LOGIN_ID}} {{TEMP_PASSWORD}} {{ACTIVATION_URL}} {{PORTAL_URL}}",
+                    }
+                )
+            )
+
+    monkeypatch.setattr(genai, "Client", DummyClient)
+
+    res = compose_invitation_email(
+        full_name="Test Nurse",
+        login_id="nurse@citycare.org",
+        hospital_name="City Care",
+        role_value="nurse",
+        department="Nursing",
+        ward_name="Ward 1",
+        inviter_name="Admin",
+        expires_at="2026-12-28T00:00:00Z",
+        raw_token="tok-strip-test",
+        temporary_password="TempPw!998877",
+        is_new_account=True,
+        request_id="req-strip-01",
+    )
+
+    assert captured_init["api_key"] == "AQ.testkey-for-strip-check-12345"
+    assert captured_init["http_options"].timeout == 20000
+    assert captured_call["model"] == "gemini-3.5-flash-lite"
+    assert res["generated_by"] == "gemini:gemini-3.5-flash-lite"
+    assert res["ai_error"] is None
+    assert res["ai_error_code"] is None
+    assert res["ai_request_id"] == "req-strip-01"
+
+
+def test_gemini_fenced_json_and_invalid_responses(caplog):
+    from app.services.invitation_composer import (
+        GEMINI_RESPONSE_INVALID,
+        USER_FACING_AI_UNAVAILABLE,
+    )
+
+    # Fenced JSON succeeds and validates
+    fenced_client = SimpleNamespace(
+        models=SimpleNamespace(
+            generate_content=lambda **_kw: SimpleNamespace(
+                text=(
+                    "```json\n"
+                    + json.dumps(
+                        {
+                            "subject": "Welcome to WardRelay AI",
+                            "body_template": "Hello! Sign in using {{LOGIN_ID}} at {{PORTAL_URL}}.",
+                        }
+                    )
+                    + "\n```"
+                )
+            )
+        )
+    )
+    ok_res = compose_invitation_email(
+        full_name="Nurse One",
+        login_id="n1@citycare.org",
+        hospital_name="City Care",
+        role_value="nurse",
+        department="Nursing",
+        ward_name=None,
+        inviter_name="Admin",
+        expires_at=None,
+        raw_token="tok-fenced-123",
+        temporary_password="TempPassword!123",
+        is_new_account=True,
+        gemini_client=fenced_client,
+    )
+    assert ok_res["generated_by"].startswith("gemini:")
+    assert ok_res["ai_error_code"] is None
+    # Missing placeholders were automatically appended
+    assert "{{TEMP_PASSWORD}}" in ok_res["body_template"]
+    assert "{{ACTIVATION_URL}}" in ok_res["body_template"]
+    assert "TempPassword!123" in ok_res["email_body"]
+
+    # Empty response -> GEMINI_RESPONSE_INVALID, 1 attempt (no retry), fallback used
+    for bad_text in ["", "   ", "not json at all", json.dumps({"subject": "hi"})]:
+        calls = {"n": 0}
+
+        def _bad_gen(**_kw):
+            calls["n"] += 1
+            return SimpleNamespace(text=bad_text)
+
+        sleeps = []
+        res = compose_invitation_email(
+            full_name="Nurse Two",
+            login_id="n2@citycare.org",
+            hospital_name="City Care",
+            role_value="nurse",
+            department="Nursing",
+            ward_name=None,
+            inviter_name="Admin",
+            expires_at=None,
+            raw_token="tok-secret-never-log",
+            temporary_password="TempPassword!NeverLog",
+            is_new_account=True,
+            gemini_client=SimpleNamespace(models=SimpleNamespace(generate_content=_bad_gen)),
+            _sleep=sleeps.append,
+        )
+        assert calls["n"] == 1
+        assert sleeps == []
+        assert res["generated_by"] == "standard_template_fallback"
+        assert res["ai_error"] == USER_FACING_AI_UNAVAILABLE
+        assert res["ai_error_code"] == GEMINI_RESPONSE_INVALID
+        assert "TempPassword!NeverLog" not in caplog.text
+        assert "tok-secret-never-log" not in caplog.text
+
+
+def test_gemini_client_error_classification_no_retry_for_permanent_errors(caplog):
+    import logging
+    from google.genai.errors import ClientError
+    from app.services.invitation_composer import (
+        GEMINI_AUTH_ERROR,
+        GEMINI_MODEL_UNAVAILABLE,
+        USER_FACING_AI_UNAVAILABLE,
+    )
+
+    caplog.set_level(logging.WARNING, logger="wardrelay.invitation_composer")
+
+    # 1. Model unavailable (exact gemini-2.5-flash 404 NOT_FOUND error shape)
+    calls_404 = {"n": 0}
+    sleeps_404 = []
+
+    def _err_404(**_kw):
+        calls_404["n"] += 1
+        raise ClientError(
+            404,
+            {
+                "error": {
+                    "code": 404,
+                    "message": "This model models/gemini-2.5-flash is no longer available to new users.",
+                    "status": "NOT_FOUND",
+                }
+            },
+        )
+
+    res_404 = compose_invitation_email(
+        full_name="Dr. Asha",
+        login_id="asha@citycare.org",
+        hospital_name="City Care",
+        role_value="clinician",
+        department="Clinician",
+        ward_name=None,
+        inviter_name="Admin",
+        expires_at=None,
+        raw_token="raw-tok-404-secret",
+        temporary_password="TempPw!404Secret",
+        is_new_account=True,
+        gemini_client=SimpleNamespace(models=SimpleNamespace(generate_content=_err_404)),
+        request_id="req-404-test",
+        _sleep=sleeps_404.append,
+    )
+    assert calls_404["n"] == 1
+    assert sleeps_404 == []
+    assert res_404["generated_by"] == "standard_template_fallback"
+    assert res_404["ai_error"] == USER_FACING_AI_UNAVAILABLE
+    assert res_404["ai_error_code"] == GEMINI_MODEL_UNAVAILABLE
+    assert res_404["ai_request_id"] == "req-404-test"
+
+    # 2. Invalid API key (403) -> GEMINI_AUTH_ERROR, redacted in logs, no retry
+    calls_403 = {"n": 0}
+    fake_key_leak = "AQ.FAKEKEY1234567890ABCDEF"
+
+    def _err_403(**_kw):
+        calls_403["n"] += 1
+        raise ClientError(
+            403,
+            {
+                "error": {
+                    "code": 403,
+                    "message": f"API key not valid: {fake_key_leak}",
+                    "status": "PERMISSION_DENIED",
+                }
+            },
+        )
+
+    res_403 = compose_invitation_email(
+        full_name="Dr. Bob",
+        login_id="bob@citycare.org",
+        hospital_name="City Care",
+        role_value="billing",
+        department="Billing",
+        ward_name=None,
+        inviter_name="Admin",
+        expires_at=None,
+        raw_token="raw-tok-403-secret",
+        temporary_password="TempPw!403Secret",
+        is_new_account=True,
+        gemini_client=SimpleNamespace(models=SimpleNamespace(generate_content=_err_403)),
+        request_id="req-403-test",
+    )
+    assert calls_403["n"] == 1
+    assert res_403["ai_error_code"] == GEMINI_AUTH_ERROR
+    assert fake_key_leak not in caplog.text
+    assert "TempPw!404Secret" not in caplog.text
+    assert "TempPw!403Secret" not in caplog.text
+    assert "raw-tok-404-secret" not in caplog.text
+    assert "raw-tok-403-secret" not in caplog.text
+
+
+def test_gemini_transient_errors_retry_with_backoff_and_recover():
+    from google.genai.errors import ClientError, ServerError
+    from app.services.invitation_composer import (
+        GEMINI_RATE_LIMITED,
+        GEMINI_SERVICE_UNAVAILABLE,
+        GEMINI_TIMEOUT,
+    )
+
+    # 1. Rate-limit (429) succeeds on 2nd attempt
+    rl_calls = {"n": 0}
+    rl_sleeps = []
+
+    def _rl_then_ok(**_kw):
+        rl_calls["n"] += 1
+        if rl_calls["n"] == 1:
+            raise ClientError(
+                429,
+                {"error": {"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}},
+            )
+        return SimpleNamespace(
+            text=json.dumps(
+                {
+                    "subject": "WardRelay Invite — Pharmacy",
+                    "body_template": "Welcome! {{LOGIN_ID}} {{TEMP_PASSWORD}} {{ACTIVATION_URL}} {{PORTAL_URL}}",
+                }
+            )
+        )
+
+    res_ok = compose_invitation_email(
+        full_name="Pharm A",
+        login_id="pa@citycare.org",
+        hospital_name="City Care",
+        role_value="pharmacy",
+        department="Pharmacy",
+        ward_name=None,
+        inviter_name="Admin",
+        expires_at=None,
+        raw_token="tok-rl-ok",
+        temporary_password="TempPw!RL1",
+        is_new_account=True,
+        gemini_client=SimpleNamespace(models=SimpleNamespace(generate_content=_rl_then_ok)),
+        _sleep=rl_sleeps.append,
+    )
+    assert rl_calls["n"] == 2
+    assert len(rl_sleeps) == 1
+    assert res_ok["generated_by"].startswith("gemini:")
+    assert res_ok["ai_error_code"] is None
+
+    # 2. Persistent 429 exhausts 3 attempts -> GEMINI_RATE_LIMITED
+    rl_fail_calls = {"n": 0}
+    rl_fail_sleeps = []
+
+    def _rl_always(**_kw):
+        rl_fail_calls["n"] += 1
+        raise ClientError(
+            429,
+            {"error": {"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}},
+        )
+
+    res_rl = compose_invitation_email(
+        full_name="Pharm B",
+        login_id="pb@citycare.org",
+        hospital_name="City Care",
+        role_value="pharmacy",
+        department="Pharmacy",
+        ward_name=None,
+        inviter_name="Admin",
+        expires_at=None,
+        raw_token="tok-rl-fail",
+        temporary_password="TempPw!RL2",
+        is_new_account=True,
+        gemini_client=SimpleNamespace(models=SimpleNamespace(generate_content=_rl_always)),
+        _sleep=rl_fail_sleeps.append,
+    )
+    assert rl_fail_calls["n"] == 3
+    assert len(rl_fail_sleeps) == 2
+    assert res_rl["ai_error_code"] == GEMINI_RATE_LIMITED
+
+    # 3. TimeoutError -> retries 3 times -> GEMINI_TIMEOUT
+    to_calls = {"n": 0}
+
+    def _timeout(**_kw):
+        to_calls["n"] += 1
+        raise TimeoutError("timed out")
+
+    res_to = compose_invitation_email(
+        full_name="Nurse T",
+        login_id="nt@citycare.org",
+        hospital_name="City Care",
+        role_value="nurse",
+        department="Nursing",
+        ward_name=None,
+        inviter_name="Admin",
+        expires_at=None,
+        raw_token="tok-to",
+        temporary_password="TempPw!TO1",
+        is_new_account=True,
+        gemini_client=SimpleNamespace(models=SimpleNamespace(generate_content=_timeout)),
+        _sleep=lambda _d: None,
+    )
+    assert to_calls["n"] == 3
+    assert res_to["ai_error_code"] == GEMINI_TIMEOUT
+
+    # 4. Upstream 503 ServerError -> retries 3 times -> GEMINI_SERVICE_UNAVAILABLE
+    srv_calls = {"n": 0}
+
+    def _srv_503(**_kw):
+        srv_calls["n"] += 1
+        raise ServerError(
+            503,
+            {"error": {"code": 503, "message": "Service unavailable", "status": "UNAVAILABLE"}},
+        )
+
+    res_503 = compose_invitation_email(
+        full_name="Nurse S",
+        login_id="ns@citycare.org",
+        hospital_name="City Care",
+        role_value="nurse",
+        department="Nursing",
+        ward_name=None,
+        inviter_name="Admin",
+        expires_at=None,
+        raw_token="tok-503",
+        temporary_password="TempPw!503",
+        is_new_account=True,
+        gemini_client=SimpleNamespace(models=SimpleNamespace(generate_content=_srv_503)),
+        _sleep=lambda _d: None,
+    )
+    assert srv_calls["n"] == 3
+    assert res_503["ai_error_code"] == GEMINI_SERVICE_UNAVAILABLE
+
+
+def test_prepare_email_endpoint_is_non_mutating_and_returns_diagnostics(monkeypatch):
+    import app.api.routes as routes_mod
+
+    admin_user = UserContext(
+        user_id="admin-1",
+        name="Dr. Admin",
+        email="admin@citycare.org",
+        role=Role.administrator,
+        department=DepartmentName.coordination,
+        hospital_id="hosp-1",
+        hospital_name="City Care Hospital",
+    )
+
+    class StubStore:
+        def __init__(self):
+            self.sb = None
+            self.created_invitations = 0
+            self.saved_templates = []
+            self.inv_row = {
+                "id": "inv-123",
+                "hospital_id": "hosp-1",
+                "full_name": "Riya Nurse",
+                "email": "riya@citycare.org",
+                "role": "nurse",
+                "department": "Nursing",
+                "assigned_ward_id": None,
+                "existing_account": False,
+                "invitation_notes": "Day shift",
+                "expires_at": "2026-12-28T00:00:00Z",
+            }
+
+        def get_invitation_row(self, hospital_id, invitation_id):
+            return self.inv_row if hospital_id == "hosp-1" and invitation_id == "inv-123" else None
+
+        def save_invitation_email_template(self, hospital_id, invitation_id, *, subject, body_template, generated_by):
+            self.saved_templates.append((hospital_id, invitation_id, subject, body_template, generated_by))
+
+        def create_invitation(self, *args, **kwargs):
+            self.created_invitations += 1
+            raise AssertionError("prepare-email must NEVER create another invitation")
+
+    stub_store = StubStore()
+    app.dependency_overrides[get_current_user] = lambda: admin_user
+    app.dependency_overrides[get_supabase_store] = lambda: stub_store
+
+    def _fake_compose(**kwargs):
+        assert kwargs["raw_token"] == ""
+        assert kwargs["temporary_password"] is None
+        return {
+            "subject": "WardRelay AI Invitation — City Care Hospital (Nurse)",
+            "body_template": "Hello {{LOGIN_ID}}",
+            "email_body": "Hello riya@citycare.org",
+            "portal_url": "https://wardrelay.vercel.app/nurse/login",
+            "activation_url": "[Activation link]",
+            "generated_by": "standard_template_fallback",
+            "ai_error": "AI email generation is temporarily unavailable. A standard invitation template is available.",
+            "ai_error_code": "GEMINI_MODEL_UNAVAILABLE",
+            "ai_request_id": kwargs.get("request_id") or "req-stub",
+        }
+
+    monkeypatch.setattr(routes_mod, "compose_invitation_email", _fake_compose)
+    try:
+        r = client.post(
+            "/api/v1/invitations/inv-123/prepare-email",
+            json={"invitation_notes": "Day shift"},
+            headers={"X-Request-ID": "req-prep-42"},
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert body["email_ai_error_code"] == "GEMINI_MODEL_UNAVAILABLE"
+        assert body["email_ai_request_id"] == "req-prep-42"
+        assert stub_store.created_invitations == 0
+        assert len(stub_store.saved_templates) == 1
+    finally:
+        app.dependency_overrides.clear()

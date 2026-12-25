@@ -62,6 +62,8 @@ export function ManualInvitationComposer({
         email_body: string;
         email_generated_by: string;
         email_ai_error?: string | null;
+        email_ai_error_code?: string | null;
+        email_ai_request_id?: string | null;
         portal_url: string;
       }>(`/api/v1/invitations/${inv.id}/prepare-email`, {
         method: "POST",
@@ -75,6 +77,8 @@ export function ManualInvitationComposer({
         email_body: res.email_body,
         email_generated_by: res.email_generated_by,
         email_ai_error: res.email_ai_error,
+        email_ai_error_code: res.email_ai_error_code,
+        email_ai_request_id: res.email_ai_request_id,
         portal_url: res.portal_url,
         // Password is redacted when regenerating without rotation
         temporary_password: null,
@@ -84,7 +88,7 @@ export function ManualInvitationComposer({
       toast(
         res.email_generated_by.startsWith("gemini:")
           ? "Email body regenerated with Gemini."
-          : "Gemini unavailable — regenerated using standard template.",
+          : "AI email generation unavailable — using standard template.",
         "info"
       );
     } catch (err) {
@@ -176,9 +180,23 @@ export function ManualInvitationComposer({
       </div>
 
       {inv.email_ai_error && (
-        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900 flex items-start gap-2">
-          <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
-          <span>{inv.email_ai_error}</span>
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 flex items-start gap-2.5">
+          <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" />
+          <div className="space-y-1">
+            <p className="font-medium">{inv.email_ai_error}</p>
+            {user?.role === "administrator" && (inv.email_ai_error_code || inv.email_ai_request_id) && (
+              <p className="text-[11px] text-amber-800/90 font-mono">
+                {inv.email_ai_error_code ? `Diagnostic: ${inv.email_ai_error_code}` : ""}
+                {inv.email_ai_error_code && inv.email_ai_request_id ? " · " : ""}
+                {inv.email_ai_request_id ? `Request ID: ${inv.email_ai_request_id}` : ""}
+              </p>
+            )}
+            {user?.role === "administrator" && inv.email_ai_error_code === "GEMINI_MODEL_UNAVAILABLE" && (
+              <p className="text-[11px] text-amber-800">
+                The configured <span className="font-mono">GEMINI_MODEL</span> is unavailable for this API key. Update it to a supported model in the backend environment settings.
+              </p>
+            )}
+          </div>
         </div>
       )}
 

@@ -250,5 +250,7 @@ export interface InvitationItem {
   email_body?: string | null;
   email_generated_by?: string | null;
   email_ai_error?: string | null;
+  email_ai_error_code?: string | null;
+  email_ai_request_id?: string | null;
   temporary_password?: string | null;
 }

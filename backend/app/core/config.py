@@ -29,8 +29,16 @@ class Settings(BaseSettings):
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 
     @property
+    def clean_gemini_api_key(self) -> str:
+        return self.gemini_api_key.strip()
+
+    @property
+    def clean_gemini_model(self) -> str:
+        return self.gemini_model.strip()
+
+    @property
     def gemini_configured(self) -> bool:
-        return bool(self.gemini_api_key.strip() and self.gemini_model.strip())
+        return bool(self.clean_gemini_api_key and self.clean_gemini_model)
 
     @property
     def supabase_configured(self) -> bool:

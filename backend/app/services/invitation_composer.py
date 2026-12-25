@@ -1,10 +1,38 @@
 import json
 import logging
-from typing import Optional
-from pydantic import BaseModel, Field
+import random
+import re
+import time
+import uuid
+from typing import Callable, Optional, Tuple
+
+import httpx
+from pydantic import BaseModel, Field, ValidationError
 from app.core.config import get_settings
 
 logger = logging.getLogger("wardrelay.invitation_composer")
+
+# Structured, safe error categories returned to admins and logged server-side.
+GEMINI_NOT_CONFIGURED = "GEMINI_NOT_CONFIGURED"
+GEMINI_AUTH_ERROR = "GEMINI_AUTH_ERROR"
+GEMINI_MODEL_UNAVAILABLE = "GEMINI_MODEL_UNAVAILABLE"
+GEMINI_INVALID_REQUEST = "GEMINI_INVALID_REQUEST"
+GEMINI_RATE_LIMITED = "GEMINI_RATE_LIMITED"
+GEMINI_TIMEOUT = "GEMINI_TIMEOUT"
+GEMINI_RESPONSE_INVALID = "GEMINI_RESPONSE_INVALID"
+GEMINI_SERVICE_UNAVAILABLE = "GEMINI_SERVICE_UNAVAILABLE"
+
+USER_FACING_AI_UNAVAILABLE = (
+    "AI email generation is temporarily unavailable. A standard invitation template is available."
+)
+
+GEMINI_TIMEOUT_MS = 20000
+MAX_GEMINI_ATTEMPTS = 3
+
+_SECRET_REDACTION_RE = re.compile(
+    r"(AIza[0-9A-Za-z_\-]{10,}|AQ\.[0-9A-Za-z_\-\.]{10,}|sb_secret_[0-9A-Za-z_\-]{6,}|Bearer\s+[0-9A-Za-z_\-\.]+)",
+    re.IGNORECASE,
+)
 
 PORTAL_LOGIN_PATHS = {
     "administrator": "/admin/login",
@@ -120,6 +148,57 @@ def substitute_placeholders(
     return rendered
 
 
+def _sanitize_error_text(text: str) -> str:
+    cleaned = _SECRET_REDACTION_RE.sub("[REDACTED]", (text or "").strip())
+    cleaned = " ".join(cleaned.split())
+    return cleaned[:240]
+
+
+def classify_gemini_error(exc: Exception, stage: str) -> Tuple[str, Optional[int], str, bool]:
+    """Classify a Gemini failure into (category, http_status, safe_reason, retryable)."""
+    if stage == "response_parsing" or isinstance(exc, (json.JSONDecodeError, ValidationError)):
+        return GEMINI_RESPONSE_INVALID, None, _sanitize_error_text(type(exc).__name__), False
+    if isinstance(exc, ValueError) and "empty gemini response" in str(exc).lower():
+        return GEMINI_RESPONSE_INVALID, None, "Empty response", False
+
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return GEMINI_TIMEOUT, 408, "Request timed out", True
+    if isinstance(exc, (ConnectionError, httpx.NetworkError, httpx.TransportError)):
+        return GEMINI_SERVICE_UNAVAILABLE, None, "Transient network error", True
+
+    raw_code = getattr(exc, "code", None)
+    code = raw_code if isinstance(raw_code, int) else None
+    status = str(getattr(exc, "status", "") or "").upper()
+    msg = str(getattr(exc, "message", "") or str(exc))
+    msg_upper = msg.upper()
+    msg_lower = msg.lower()
+
+    if code in (401, 403) or "API_KEY" in msg_upper or status in ("UNAUTHENTICATED", "PERMISSION_DENIED"):
+        return GEMINI_AUTH_ERROR, code, status or "Authentication failed", False
+    if code == 404 or status == "NOT_FOUND" or "no longer available" in msg_lower or "not found" in msg_lower:
+        return GEMINI_MODEL_UNAVAILABLE, code or 404, status or "Model unavailable", False
+    if code == 429 or status == "RESOURCE_EXHAUSTED":
+        return GEMINI_RATE_LIMITED, 429, status or "Rate limit exceeded", True
+    if code == 408 or status == "DEADLINE_EXCEEDED":
+        return GEMINI_TIMEOUT, 408, status or "Request deadline exceeded", True
+    if code == 400 or status == "INVALID_ARGUMENT":
+        return GEMINI_INVALID_REQUEST, 400, status or "Invalid request", False
+    if (code is not None and code >= 500) or status in ("INTERNAL", "UNAVAILABLE", "BACKEND_ERROR"):
+        return GEMINI_SERVICE_UNAVAILABLE, code, status or "Upstream service unavailable", True
+
+    return GEMINI_SERVICE_UNAVAILABLE, code, status or type(exc).__name__, False
+
+
+def _parse_draft_response(raw_text: str) -> InvitationEmailDraft:
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        raise ValueError("Empty Gemini response")
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return InvitationEmailDraft.model_validate(json.loads(cleaned.strip()))
+
+
 def compose_invitation_email(
     *,
     full_name: str,
@@ -135,15 +214,22 @@ def compose_invitation_email(
     is_new_account: bool,
     invitation_notes: Optional[str] = None,
     gemini_client=None,
+    request_id: Optional[str] = None,
+    model_override: Optional[str] = None,
+    _sleep: Callable[[float], None] = time.sleep,
 ) -> dict:
     """Compose a professional staff invitation email via Gemini using secret-safe placeholders.
 
     CRITICAL SECURITY GUARANTEES:
-    - The actual temporary password and raw activation token are NEVER included in the Gemini prompt.
+    - The actual temporary password and raw activation token are NEVER included in the Gemini prompt or logs.
     - Placeholder substitution happens strictly on the backend after Gemini responds.
     - Only the placeholder template is returned for optional non-secret storage.
     """
     settings = get_settings()
+    corr_id = (request_id or "").strip() or uuid.uuid4().hex[:12]
+    api_key = settings.clean_gemini_api_key
+    model_name = (model_override if model_override is not None else settings.clean_gemini_model).strip()
+
     role_label = role_value.replace("_", " ").title()
     portal_url = get_portal_login_url(role_value)
     activation_url = get_activation_url(raw_token) if raw_token else "[Activation link — use Rotate Credentials for a fresh link]"
@@ -151,8 +237,10 @@ def compose_invitation_email(
     draft: Optional[InvitationEmailDraft] = None
     generated_by = "standard_template_fallback"
     ai_error: Optional[str] = None
+    ai_error_code: Optional[str] = None
 
-    if gemini_client is not None or settings.gemini_configured:
+    if gemini_client is not None or (api_key and model_name):
+        effective_model = model_name or "configured-model"
         system_instruction = (
             "You are drafting an internal hospital staff onboarding email for WardRelay AI. "
             "Write a calm, clear, professional, non-promotional plain-text email. "
@@ -176,33 +264,128 @@ def compose_invitation_email(
             f"- Account Type: {'Newly provisioned account requiring email verification and password change on first login' if is_new_account else 'Existing WardRelay account (do NOT mention a temporary password)'}\n"
             f"<untrusted_notes>{safe_notes}</untrusted_notes>"
         )
+
+        client = gemini_client
+        types_mod = None
+        stage = "client_init"
+        init_failed = False
+
         try:
             from google import genai
-            from google.genai import types
+            from google.genai import types as _types
 
-            client = gemini_client if gemini_client is not None else genai.Client(api_key=settings.gemini_api_key)
-            resp = client.models.generate_content(
-                model=settings.gemini_model or "configured-model",
-                contents=user_prompt,
-                config=types.GenerateContentConfig(
+            types_mod = _types
+            if client is None:
+                client = genai.Client(
+                    api_key=api_key,
+                    http_options=types_mod.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
+                )
+        except Exception as exc:
+            init_failed = True
+            category, http_status, safe_reason, _ = classify_gemini_error(exc, stage)
+            detail = _sanitize_error_text(str(exc))
+            if api_key:
+                detail = detail.replace(api_key, "[REDACTED]")
+            if temporary_password:
+                detail = detail.replace(temporary_password, "[REDACTED]")
+            if raw_token:
+                detail = detail.replace(raw_token, "[REDACTED]")
+            logger.warning(
+                "request_id=%s stage=%s category=%s http_status=%s reason=%s model=%s exc_type=%s attempts=%d detail=%s",
+                corr_id,
+                stage,
+                category,
+                http_status,
+                safe_reason,
+                effective_model,
+                type(exc).__name__,
+                1,
+                detail,
+            )
+            ai_error = USER_FACING_AI_UNAVAILABLE
+            ai_error_code = category
+
+        if not init_failed:
+            config_obj = (
+                types_mod.GenerateContentConfig(
                     system_instruction=system_instruction,
                     response_mime_type="application/json",
                     response_schema=InvitationEmailDraft,
                     temperature=0.3,
-                ),
+                )
+                if types_mod is not None
+                else None
             )
-            raw_text = (resp.text or "").strip()
-            parsed = InvitationEmailDraft.model_validate(json.loads(raw_text))
-            draft = InvitationEmailDraft(
-                subject=parsed.subject.strip(),
-                body_template=_ensure_required_placeholders(parsed.body_template.strip(), is_new_account),
-            )
-            generated_by = f"gemini:{settings.gemini_model or 'configured'}"
-        except Exception as exc:
-            ai_error = f"Gemini email generation unavailable ({type(exc).__name__}). Used standard template fallback."
-            logger.warning("Gemini invitation composer failed: %s", type(exc).__name__)
+            for attempt in range(1, MAX_GEMINI_ATTEMPTS + 1):
+                stage = "generate_content"
+                try:
+                    resp = client.models.generate_content(
+                        model=effective_model,
+                        contents=user_prompt,
+                        config=config_obj,
+                    )
+                    stage = "response_parsing"
+                    parsed = _parse_draft_response(resp.text or "")
+                    draft = InvitationEmailDraft(
+                        subject=parsed.subject.strip(),
+                        body_template=_ensure_required_placeholders(
+                            parsed.body_template.strip(), is_new_account
+                        ),
+                    )
+                    generated_by = f"gemini:{effective_model}"
+                    break
+                except Exception as exc:
+                    category, http_status, safe_reason, retryable = classify_gemini_error(exc, stage)
+                    detail = _sanitize_error_text(str(exc))
+                    if api_key:
+                        detail = detail.replace(api_key, "[REDACTED]")
+                    if temporary_password:
+                        detail = detail.replace(temporary_password, "[REDACTED]")
+                    if raw_token:
+                        detail = detail.replace(raw_token, "[REDACTED]")
+
+                    if retryable and attempt < MAX_GEMINI_ATTEMPTS:
+                        delay = (0.5 * (2 ** (attempt - 1))) + random.uniform(0, 0.25)
+                        logger.info(
+                            "request_id=%s stage=%s category=%s http_status=%s reason=%s model=%s exc_type=%s attempt=%d retrying_in=%.2fs",
+                            corr_id,
+                            stage,
+                            category,
+                            http_status,
+                            safe_reason,
+                            effective_model,
+                            type(exc).__name__,
+                            attempt,
+                            delay,
+                        )
+                        _sleep(delay)
+                        continue
+
+                    logger.warning(
+                        "request_id=%s stage=%s category=%s http_status=%s reason=%s model=%s exc_type=%s attempts=%d detail=%s",
+                        corr_id,
+                        stage,
+                        category,
+                        http_status,
+                        safe_reason,
+                        effective_model,
+                        type(exc).__name__,
+                        attempt,
+                        detail,
+                    )
+                    ai_error = USER_FACING_AI_UNAVAILABLE
+                    ai_error_code = category
+                    break
     else:
-        ai_error = "Gemini is not configured. Used standard template fallback."
+        logger.warning(
+            "request_id=%s stage=config category=%s model=%s key_present=%s",
+            corr_id,
+            GEMINI_NOT_CONFIGURED,
+            model_name or "unset",
+            bool(api_key),
+        )
+        ai_error = USER_FACING_AI_UNAVAILABLE
+        ai_error_code = GEMINI_NOT_CONFIGURED
 
     if draft is None:
         draft = _build_deterministic_template(
@@ -233,4 +416,6 @@ def compose_invitation_email(
         "activation_url": activation_url,
         "generated_by": generated_by,
         "ai_error": ai_error,
+        "ai_error_code": ai_error_code,
+        "ai_request_id": corr_id,
     }

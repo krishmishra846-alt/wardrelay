@@ -1871,6 +1871,7 @@ def _build_manual_invitation(
     payload: CreateInvitationRequest,
     user: UserContext,
     store: SupabaseStore,
+    request_id: Optional[str] = None,
 ) -> InvitationItem:
     require_can_invite_role(user, payload.role)
     ward_name = _resolve_ward_name(store, user.hospital_id, payload.assigned_ward_id)
@@ -1943,6 +1944,7 @@ def _build_manual_invitation(
         temporary_password=temp_password,
         is_new_account=not existing_account,
         invitation_notes=payload.invitation_notes,
+        request_id=request_id,
     )
 
     if hasattr(store, "save_invitation_email_template"):
@@ -1966,6 +1968,8 @@ def _build_manual_invitation(
     inv.email_body = composed["email_body"]
     inv.email_generated_by = composed["generated_by"]
     inv.email_ai_error = composed["ai_error"]
+    inv.email_ai_error_code = composed["ai_error_code"]
+    inv.email_ai_request_id = composed["ai_request_id"]
     # One-time ephemeral return only; NEVER stored in DB or logs
     inv.temporary_password = temp_password
 
@@ -1984,10 +1988,16 @@ def _build_manual_invitation(
 @router.post("/invitations", response_model=InvitationItem, status_code=status.HTTP_201_CREATED)
 def create_invitation(
     payload: CreateInvitationRequest,
+    request: Request,
     user: UserContext = Depends(get_current_user),
     store: SupabaseStore = Depends(get_supabase_store),
 ):
-    return _build_manual_invitation(payload, user, store)
+    return _build_manual_invitation(
+        payload,
+        user,
+        store,
+        request_id=getattr(request.state, "request_id", None),
+    )
 
 
 @router.get("/invitations/{invitation_id}", response_model=InvitationItem)
@@ -2021,6 +2031,7 @@ def get_invitation_detail(
 def prepare_invitation_email(
     invitation_id: str,
     payload: PrepareInvitationEmailRequest,
+    request: Request,
     user: UserContext = Depends(get_current_user),
     store: SupabaseStore = Depends(get_supabase_store),
 ):
@@ -2043,6 +2054,7 @@ def prepare_invitation_email(
         temporary_password=None,
         is_new_account=not bool(row.get("existing_account", False)),
         invitation_notes=payload.invitation_notes or row.get("invitation_notes"),
+        request_id=getattr(request.state, "request_id", None),
     )
     store.save_invitation_email_template(
         user.hospital_id,
@@ -2056,6 +2068,8 @@ def prepare_invitation_email(
         "email_body": composed["email_body"],
         "email_generated_by": composed["generated_by"],
         "email_ai_error": composed["ai_error"],
+        "email_ai_error_code": composed["ai_error_code"],
+        "email_ai_request_id": composed["ai_request_id"],
         "portal_url": composed["portal_url"],
     }
 
@@ -2086,6 +2100,7 @@ def mark_invitation_manually_sent(
 @router.post("/invitations/{invitation_id}/rotate-credentials", response_model=InvitationItem)
 def rotate_invitation_credentials(
     invitation_id: str,
+    request: Request,
     user: UserContext = Depends(get_current_user),
     store: SupabaseStore = Depends(get_supabase_store),
 ):
@@ -2117,6 +2132,7 @@ def rotate_invitation_credentials(
         temporary_password=temp_pw,
         is_new_account=not existing_account,
         invitation_notes=row.get("invitation_notes"),
+        request_id=getattr(request.state, "request_id", None),
     )
     store.save_invitation_email_template(
         user.hospital_id,
@@ -2131,6 +2147,8 @@ def rotate_invitation_credentials(
     inv.email_body = composed["email_body"]
     inv.email_generated_by = composed["generated_by"]
     inv.email_ai_error = composed["ai_error"]
+    inv.email_ai_error_code = composed["ai_error_code"]
+    inv.email_ai_request_id = composed["ai_request_id"]
     inv.temporary_password = temp_pw
 
     store.add_audit(

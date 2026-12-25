@@ -291,6 +291,8 @@ class InvitationItem(BaseModel):
     email_body: Optional[str] = None
     email_generated_by: Optional[str] = None
     email_ai_error: Optional[str] = None
+    email_ai_error_code: Optional[str] = None
+    email_ai_request_id: Optional[str] = None
     # One-time ephemeral display only on creation / credential rotation; NEVER stored in DB or returned in list/get.
     temporary_password: Optional[str] = None
 

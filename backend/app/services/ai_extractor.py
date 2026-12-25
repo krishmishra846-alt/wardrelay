@@ -167,7 +167,10 @@ def run_gemini_extraction(
     from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=settings.gemini_api_key)
+    client = genai.Client(
+        api_key=settings.clean_gemini_api_key,
+        http_options=types.HttpOptions(timeout=25000),
+    )
     trimmed_pages = [
         {"page": p["page"], "text": p["text"][:3500]}
         for p in pages[:6]
@@ -189,7 +192,7 @@ def run_gemini_extraction(
     for _attempt in range(2):
         try:
             response = client.models.generate_content(
-                model=settings.gemini_model,
+                model=settings.clean_gemini_model,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     system_instruction=system_instruction,
@@ -208,7 +211,7 @@ def run_gemini_extraction(
                     f.extraction_status = "ambiguous"
                 else:
                     f.extraction_status = "extracted"
-            return parsed, settings.gemini_model, False
+            return parsed, settings.clean_gemini_model, False
         except Exception as exc:
             last_error = exc
 
@@ -423,13 +426,16 @@ def run_ai_assist(
             "refused": False,
             "configured": True,
             "references": [],
-            "model_used": settings.gemini_model,
+            "model_used": settings.clean_gemini_model,
         }
 
     from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=settings.gemini_api_key)
+    client = genai.Client(
+        api_key=settings.clean_gemini_api_key,
+        http_options=types.HttpOptions(timeout=25000),
+    )
     summary_context = {
         "case_code": case.case_code,
         "status": case.status.value,
@@ -469,7 +475,7 @@ def run_ai_assist(
     }
     try:
         resp = client.models.generate_content(
-            model=settings.gemini_model,
+            model=settings.clean_gemini_model,
             contents=f"User question: {prompt}\n\nCase Administrative Context:\n{json.dumps(summary_context)}",
             config=types.GenerateContentConfig(
                 system_instruction=(
@@ -486,7 +492,7 @@ def run_ai_assist(
             "refused": False,
             "configured": True,
             "references": references,
-            "model_used": settings.gemini_model,
+            "model_used": settings.clean_gemini_model,
         }
     except Exception:
         if allow_demo_fallback:
