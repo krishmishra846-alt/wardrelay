@@ -1,5 +1,8 @@
 import json
+import logging
+import random
 import re
+import time
 from typing import List, Optional, Tuple
 from app.core.config import get_settings
 from app.models.schemas import (
@@ -14,6 +17,82 @@ from app.models.schemas import (
     SignatureMarker,
     TaskItem,
 )
+
+logger = logging.getLogger("wardrelay.ai_extractor")
+
+MAX_EXTRACTION_ATTEMPTS = 3
+GEMINI_EXTRACTION_TIMEOUT_MS = 25000
+
+_SECRET_REDACTION_RE = re.compile(
+    r"(AIza[0-9A-Za-z_\-]{10,}|AQ\.[0-9A-Za-z_\-\.]{10,}|sb_secret_[0-9A-Za-z_\-]{6,}|Bearer\s+[0-9A-Za-z_\-\.]+)",
+    re.IGNORECASE,
+)
+
+
+def _redact_secret(text: str) -> str:
+    return _SECRET_REDACTION_RE.sub("[REDACTED]", text or "")
+
+
+def _classify_extraction_error(exc: Exception) -> Tuple[str, bool, Optional[int]]:
+    """Return (safe_category, retryable, http_status) without exposing secrets or raw payloads."""
+    msg = _redact_secret(str(exc)).lower()
+    status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if not isinstance(status_code, int):
+        status_code = None
+
+    if status_code in (401, 403) or "api key" in msg or "unauthenticated" in msg or "permission_denied" in msg:
+        return "GEMINI_AUTH_ERROR", False, status_code
+    if status_code == 404 or "not found" in msg and "model" in msg:
+        return "GEMINI_MODEL_UNAVAILABLE", False, status_code
+    if status_code == 429 or "quota" in msg or "resource_exhausted" in msg or "rate limit" in msg:
+        return "GEMINI_RATE_LIMITED", True, status_code
+    if status_code in (500, 502, 503, 504) or "unavailable" in msg or "overloaded" in msg:
+        return "GEMINI_SERVICE_UNAVAILABLE", True, status_code
+    if "timeout" in msg or "timed out" in msg or "deadline" in msg:
+        return "GEMINI_TIMEOUT", True, status_code
+    if "validation" in type(exc).__name__.lower() or "json" in msg:
+        return "GEMINI_RESPONSE_INVALID", False, status_code
+    if status_code == 400 or "invalid_argument" in msg:
+        return "GEMINI_INVALID_REQUEST", False, status_code
+    return "GEMINI_SERVICE_UNAVAILABLE", True, status_code
+
+
+def _ground_evidence_fields(parsed: AIExtractionPayload, pages: List[dict]) -> None:
+    """Validate page bounds and verbatim snippet presence against extracted PDF text.
+
+    Never fabricates snippets or confirms fields automatically.
+    """
+    max_page = max(1, len(pages))
+    page_text_map = {int(p.get("page", idx + 1)): (p.get("text") or "") for idx, p in enumerate(pages)}
+
+    for f in parsed.fields:
+        f.confidence_source = "model_reported"
+        f.confirmed = False
+        if f.page < 1 or f.page > max_page:
+            f.page = 1
+        if not f.value or not str(f.value).strip():
+            f.extraction_status = "missing"
+            continue
+
+        snippet = (f.snippet or "").strip()
+        page_text = page_text_map.get(f.page, "")
+        snippet_found = bool(snippet and page_text and snippet.lower() in page_text.lower())
+
+        # If not on stated page, check other pages once to fix off-by-one page attribution
+        if snippet and not snippet_found:
+            for p_num, p_txt in page_text_map.items():
+                if snippet.lower() in p_txt.lower():
+                    f.page = p_num
+                    snippet_found = True
+                    break
+
+        if not snippet_found and page_text:
+            # Do not fabricate a snippet; mark ambiguous for human verification
+            f.extraction_status = "ambiguous"
+        elif f.confidence < 0.7:
+            f.extraction_status = "ambiguous"
+        else:
+            f.extraction_status = "extracted"
 
 CLINICAL_REFUSAL_KEYWORDS = (
     "diagnos",
@@ -169,7 +248,7 @@ def run_gemini_extraction(
 
     client = genai.Client(
         api_key=settings.clean_gemini_api_key,
-        http_options=types.HttpOptions(timeout=25000),
+        http_options=types.HttpOptions(timeout=GEMINI_EXTRACTION_TIMEOUT_MS),
     )
     trimmed_pages = [
         {"page": p["page"], "text": p["text"][:3500]}
@@ -179,7 +258,9 @@ def run_gemini_extraction(
         "You are an administrative document metadata extractor for a hospital discharge-readiness workflow. "
         "Extract ONLY administrative metadata: document_type (from the allowed enum), case_reference, "
         "document_date, facility_name (only if explicitly present), signature_marker (present/absent/unclear), "
-        "and fields with confidence (0.0-1.0), page (1-indexed), and short verbatim snippet from the text. "
+        "and fields (document_type, case_reference, document_date, facility_name, signature_detected). "
+        "For every field include: key, label, value (null if absent), confidence (0.0-1.0), "
+        "page (1-indexed integer), and snippet (short verbatim quote copied EXACTLY from that page text). "
         "Do NOT diagnose, prescribe, assess clinical risk, or recommend treatment. "
         "Do NOT invent or infer missing values; return null if absent."
     )
@@ -188,37 +269,62 @@ def run_gemini_extraction(
         f"Pages JSON:\n{json.dumps(trimmed_pages, ensure_ascii=False)}"
     )
 
-    last_error: Optional[Exception] = None
-    for _attempt in range(2):
+    last_category = "GEMINI_SERVICE_UNAVAILABLE"
+    last_status: Optional[int] = None
+    last_error_type = "UnknownError"
+    model_name = settings.clean_gemini_model
+
+    for attempt in range(1, MAX_EXTRACTION_ATTEMPTS + 1):
         try:
             response = client.models.generate_content(
-                model=settings.clean_gemini_model,
+                model=model_name,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     system_instruction=system_instruction,
                     response_mime_type="application/json",
-                    response_schema=AIExtractionPayload,
+                    response_json_schema=AIExtractionPayload.model_json_schema(),
                     temperature=0.1,
                 ),
             )
             raw_text = response.text or ""
+            if not raw_text.strip():
+                raise ValueError("Empty JSON response from Gemini")
             parsed = AIExtractionPayload.model_validate_json(raw_text)
-            for f in parsed.fields:
-                f.confidence_source = "model_reported"
-                if not f.value or not str(f.value).strip():
-                    f.extraction_status = "missing"
-                elif f.confidence < 0.7:
-                    f.extraction_status = "ambiguous"
-                else:
-                    f.extraction_status = "extracted"
-            return parsed, settings.clean_gemini_model, False
+            _ground_evidence_fields(parsed, trimmed_pages)
+            logger.info(
+                "gemini_extraction_succeeded model=%s attempt=%d fields=%d doc_type=%s",
+                model_name,
+                attempt,
+                len(parsed.fields),
+                parsed.document_type.value,
+            )
+            return parsed, model_name, False
         except Exception as exc:
-            last_error = exc
+            category, retryable, status_code = _classify_extraction_error(exc)
+            last_category = category
+            last_status = status_code
+            last_error_type = type(exc).__name__
+            logger.warning(
+                "gemini_extraction_attempt_failed category=%s model=%s attempt=%d/%d status=%s exc=%s retryable=%s",
+                category,
+                model_name,
+                attempt,
+                MAX_EXTRACTION_ATTEMPTS,
+                status_code,
+                last_error_type,
+                retryable,
+            )
+            if not retryable or attempt >= MAX_EXTRACTION_ATTEMPTS:
+                break
+            backoff = min(3.0, (0.8 * (2 ** (attempt - 1))) + random.uniform(0.05, 0.35))
+            time.sleep(backoff)
 
     if allow_demo_fallback:
         p, m = run_demo_fallback_extraction(filename, case_code, pages)
         return p, m, True
-    raise RuntimeError(f"Gemini structured extraction failed after retry: {last_error}")
+    raise RuntimeError(
+        f"Gemini structured extraction failed ({last_category}, status={last_status}, exc={last_error_type})."
+    )
 
 
 def compute_document_warnings(

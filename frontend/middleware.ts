@@ -11,7 +11,7 @@ const PORTAL_PREFIXES: { prefix: string; loginPath: string; publicPaths: string[
   {
     prefix: "/patient",
     loginPath: "/patient/login",
-    publicPaths: ["/patient/login", "/patient/signup", "/patient/forgot-password"],
+    publicPaths: ["/patient/login", "/patient/signup", "/patient/forgot-password", "/patient/activate"],
   },
 ];
 

@@ -126,7 +126,7 @@ export default function DocumentReviewPage() {
   const handleReExtract = async () => {
     setSaving(true);
     try {
-      await apiFetch(`/api/v1/documents/${documentId}/extract`, { method: "POST", timeoutMs: 45000 });
+      await apiFetch(`/api/v1/documents/${documentId}/extract`, { method: "POST", timeoutMs: 60000 });
       toast("Extraction refreshed. Confirm every field before readiness updates.", "success");
       if (typeof window !== "undefined") window.dispatchEvent(new Event("wardrelay:mutated"));
       load();
@@ -217,12 +217,18 @@ export default function DocumentReviewPage() {
         }
       />
 
-      {ext?.is_mock && (
+      {ext?.is_mock ? (
         <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
           <strong>SIMULATED AI OUTPUT — DEMO MODE:</strong> Deterministic fallback extraction shown
           because live Gemini extraction was unavailable.
         </div>
-      )}
+      ) : ext ? (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-900">
+          <strong>LIVE AI EXTRACTION:</strong> Structured metadata extracted by{" "}
+          <span className="font-mono font-semibold">{ext.model_used}</span>. Review evidence and
+          confirm every field before readiness updates.
+        </div>
+      ) : null}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         {/* Left: Authenticated PDF / Image Preview */}

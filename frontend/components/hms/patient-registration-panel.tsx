@@ -52,7 +52,7 @@ export function PatientRegistrationPanel({
     if (role !== "administrator" && role !== "ward_coordinator") return;
     let active = true;
     const t = setTimeout(() => {
-      apiFetch<GmailStatus>("/api/v1/gmail/status")
+      apiFetch<GmailStatus>("/api/v1/integrations/gmail/status")
         .then((s) => {
           if (active) setGmailStatus(s);
         })
