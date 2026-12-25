@@ -95,16 +95,18 @@ def get_authenticated_identity(
             or (email.split("@")[0].replace(".", " ").title() if email else "Staff Member")
         )
 
-        mem_res = (
+        all_mems = (
             sb.table("memberships")
             .select("*")
             .eq("user_id", sb_user.id)
-            .eq("status", "active")
-            .limit(1)
             .execute()
+            .data
+            or []
         )
-        if mem_res.data:
-            m = mem_res.data[0]
+        # Prefer active membership on a real (non-demo) hospital
+        active_mem = next((m for m in all_mems if m.get("status") == "active"), None)
+        if active_mem:
+            m = active_mem
             hosp_res = (
                 sb.table("hospitals")
                 .select("id, name, is_demo")
@@ -129,6 +131,36 @@ def get_authenticated_identity(
                     can_invite_operational_staff=bool(m.get("can_invite_operational_staff", False)),
                     assigned_ward_id=m.get("assigned_ward_id"),
                     must_change_password=bool(m.get("must_change_password", False)),
+                    membership_status="active",
+                )
+
+        # Surface exact non-active membership status so the frontend gives accurate guidance
+        non_active_mem = next((m for m in all_mems if m.get("status") in ("pending_activation", "disabled")), None)
+        if non_active_mem:
+            m = non_active_mem
+            hosp_res = (
+                sb.table("hospitals")
+                .select("id, name, is_demo")
+                .eq("id", m["hospital_id"])
+                .eq("is_demo", False)
+                .limit(1)
+                .execute()
+            )
+            if hosp_res.data:
+                return AuthIdentity(
+                    user_id=sb_user.id,
+                    email=email,
+                    name=m.get("display_name") or display_name,
+                    email_verified=True,
+                    onboarded=False,
+                    is_demo=False,
+                    hospital_id=m["hospital_id"],
+                    hospital_name=hosp_res.data[0]["name"],
+                    role=Role(m["role"]),
+                    department=DepartmentName(m["department"]),
+                    designation=m.get("designation") or "",
+                    must_change_password=bool(m.get("must_change_password", False)),
+                    membership_status=str(m.get("status")),
                 )
 
         # Check if this authenticated Google user is linked to a Patient Portal record
@@ -164,7 +196,32 @@ def get_authenticated_identity(
                         department=DepartmentName.patient,
                         designation="Patient Portal",
                         linked_patient_id=p["id"],
+                        membership_status="active",
                     )
+        except Exception:
+            pass
+
+        pending_inv_status: Optional[str] = None
+        try:
+            inv_res = (
+                sb.table("invitations")
+                .select("status, expires_at")
+                .ilike("email", email)
+                .order("created_at", desc=True)
+                .limit(1)
+                .execute()
+                .data
+                or []
+            )
+            if inv_res:
+                raw_st = str(inv_res[0].get("status") or "")
+                exp = inv_res[0].get("expires_at")
+                if raw_st == "pending" and exp:
+                    exp_dt = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+                    if exp_dt.tzinfo is None:
+                        exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                    raw_st = "expired" if exp_dt <= datetime.now(timezone.utc) else "pending"
+                pending_inv_status = raw_st or None
         except Exception:
             pass
 
@@ -175,6 +232,7 @@ def get_authenticated_identity(
             email_verified=True,
             onboarded=False,
             is_demo=False,
+            pending_invitation_status=pending_inv_status,
         )
 
     # 2. Isolated Judge Demo session path (HttpOnly cookie or explicit header)

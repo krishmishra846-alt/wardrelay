@@ -322,6 +322,8 @@ class AuthIdentity(BaseModel):
     assigned_ward_id: Optional[str] = None
     linked_patient_id: Optional[str] = None
     must_change_password: bool = False
+    membership_status: Optional[str] = None
+    pending_invitation_status: Optional[str] = None
 
 
 class UserContext(BaseModel):
@@ -337,6 +339,8 @@ class UserContext(BaseModel):
     assigned_ward_id: Optional[str] = None
     linked_patient_id: Optional[str] = None
     must_change_password: bool = False
+    membership_status: Optional[str] = None
+    pending_invitation_status: Optional[str] = None
     is_demo: bool = False
     demo_session_id: Optional[str] = None
 
@@ -384,6 +388,14 @@ class SendInvitationEmailRequest(BaseModel):
 class CompleteInvitationActivationRequest(BaseModel):
     new_password: str = Field(min_length=8, max_length=128)
     confirm_password: str = Field(min_length=8, max_length=128)
+
+
+class StaffRepairRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=160, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+class StaffRecoveryRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=160, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 class PrepareInvitationEmailRequest(BaseModel):

@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/primitives";
 import { apiFetch } from "@/lib/api/client";
 import { GmailIntegrationPanel } from "@/components/invitations/gmail-integration-panel";
+import { StaffDiagnosticsPanel } from "@/components/invitations/staff-diagnostics-panel";
 import { ManualInvitationComposer } from "@/components/invitations/manual-invitation-composer";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 import type {
@@ -544,6 +545,7 @@ export default function SettingsPage() {
               refreshTrigger={activityRefresh}
             />
           )}
+          {canManageTeam && <StaffDiagnosticsPanel refreshTrigger={activityRefresh} />}
           {canManageTeam && (
             <Card className="p-5 space-y-4">
               <div>

@@ -228,6 +228,7 @@ def test_real_auth_provisioning_new_and_existing_users():
         id="u-existing",
         email="existing@citycare.org",
         password="OriginalUserPassword1!",
+        email_confirmed_at="2026-12-20T00:00:00Z",
         app_metadata={},
     )
     sb = FakeSupabase(auth_users=[existing_user])

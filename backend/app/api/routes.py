@@ -78,6 +78,8 @@ from app.models.schemas import (
     CompleteInvitationActivationRequest,
     PrepareInvitationEmailRequest,
     SendInvitationEmailRequest,
+    StaffRecoveryRequest,
+    StaffRepairRequest,
 )
 from app.services.gmail_service import (
     STATUS_NOT_CONFIGURED,
@@ -85,8 +87,15 @@ from app.services.gmail_service import (
     get_public_gmail_status,
     send_hospital_email,
 )
-from app.services.invitation_composer import compose_invitation_email, get_activation_url, get_portal_login_url, substitute_placeholders
+from app.services.invitation_composer import (
+    compose_invitation_email,
+    get_activation_url,
+    get_portal_login_url,
+    render_recovery_email,
+    substitute_placeholders,
+)
 from app.services.staff_provisioning import (
+    generate_staff_recovery_link,
     provision_staff_auth_account,
     rotate_staff_temp_password,
     update_staff_password,
@@ -2513,6 +2522,246 @@ def revoke_invitation(
     require_admin(user, "revoke invitations")
     store.revoke_invitation(user.hospital_id, invitation_id)
     return {"status": "revoked"}
+
+
+# ---------- Admin Staff Account Diagnostics & Safe Recovery ----------
+@router.get("/settings/staff-diagnostics")
+def get_staff_diagnostics(
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    """Safe admin-only lifecycle diagnostics for invited and active staff accounts.
+
+    Never exposes passwords, password hashes, access/refresh tokens, or raw activation links.
+    """
+    require_admin(user, "inspect staff account diagnostics")
+    if user.is_demo:
+        return []
+    sb = getattr(store, "sb", None)
+    if sb is None:
+        return []
+
+    memberships = (
+        sb.table("memberships")
+        .select("id, user_id, display_name, email, role, department, status, must_change_password, created_at")
+        .eq("hospital_id", user.hospital_id)
+        .execute()
+        .data
+        or []
+    )
+    invitations = (
+        sb.table("invitations")
+        .select("id, email, full_name, role, department, status, delivery_status, existing_account, accepted_at, expires_at, last_send_status, last_send_error, sent_at, created_at")
+        .eq("hospital_id", user.hospital_id)
+        .order("created_at", desc=True)
+        .execute()
+        .data
+        or []
+    )
+
+    auth_by_email: dict[str, dict] = {}
+    try:
+        for u in sb.auth.admin.list_users():
+            em = (getattr(u, "email", None) or "").strip().lower()
+            if em:
+                confirmed = bool(getattr(u, "email_confirmed_at", None) or getattr(u, "confirmed_at", None))
+                auth_by_email[em] = {
+                    "id": str(getattr(u, "id", "")),
+                    "confirmed": confirmed,
+                    "last_sign_in_at": str(getattr(u, "last_sign_in_at", "")) if getattr(u, "last_sign_in_at", None) else None,
+                }
+    except Exception:
+        pass
+
+    mem_by_email = {(m.get("email") or "").strip().lower(): m for m in memberships if m.get("email")}
+    latest_inv_by_email: dict[str, dict] = {}
+    for inv in invitations:
+        em = (inv.get("email") or "").strip().lower()
+        if em and em not in latest_inv_by_email:
+            latest_inv_by_email[em] = inv
+
+    all_emails = sorted(set(mem_by_email.keys()) | set(latest_inv_by_email.keys()))
+    rows: list[dict] = []
+    for em in all_emails:
+        m = mem_by_email.get(em)
+        inv = latest_inv_by_email.get(em)
+        auth_info = auth_by_email.get(em)
+
+        inv_status = None
+        if inv:
+            inv_model = store._invitation_to_model(inv)
+            inv_status = inv_model.status
+
+        mem_status = (m.get("status") if m else None) or "none"
+        needs_repair = bool(m and mem_status == "pending_activation" and inv_status == "accepted")
+        actions: list[str] = []
+        if needs_repair:
+            actions.append("repair_membership")
+        if auth_info is not None and m and m.get("user_id") != user.user_id:
+            actions.append("send_recovery")
+        if inv and inv_status in ("pending", "expired"):
+            actions.append("resend_activation")
+        if inv and inv_status == "pending":
+            actions.append("revoke_invitation")
+
+        rows.append(
+            {
+                "email": em,
+                "full_name": (m.get("display_name") if m else None) or (inv.get("full_name") if inv else None) or em,
+                "role": (m.get("role") if m else None) or (inv.get("role") if inv else None),
+                "department": (m.get("department") if m else None) or (inv.get("department") if inv else None),
+                "auth_identity": "found" if auth_info else "not_found",
+                "email_confirmation": "confirmed" if (auth_info and auth_info["confirmed"]) else "pending" if auth_info else "unknown",
+                "invitation_id": inv.get("id") if inv else None,
+                "invitation_status": inv_status or "none",
+                "membership_status": mem_status,
+                "must_change_password": bool(m.get("must_change_password", False)) if m else False,
+                "last_send_status": inv.get("last_send_status") if inv else None,
+                "last_send_error": inv.get("last_send_error") if inv else None,
+                "last_auth_event": (
+                    f"Signed in {auth_info['last_sign_in_at']}"
+                    if (auth_info and auth_info.get("last_sign_in_at"))
+                    else f"Invitation accepted {inv['accepted_at']}"
+                    if (inv and inv.get("accepted_at"))
+                    else f"Invitation sent {inv['sent_at']}"
+                    if (inv and inv.get("sent_at"))
+                    else "Awaiting activation"
+                ),
+                "needs_membership_repair": needs_repair,
+                "available_actions": actions,
+            }
+        )
+    return rows
+
+
+@router.post("/settings/staff-diagnostics/repair-membership")
+def repair_staff_membership(
+    payload: StaffRepairRequest,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    """Idempotently repair a single affected staff membership stuck in pending_activation."""
+    require_admin(user, "repair staff membership")
+    if user.is_demo:
+        raise HTTPException(status_code=403, detail="Staff diagnostics are disabled in Judge Demo sessions.")
+    try:
+        return store.repair_accepted_membership(
+            hospital_id=user.hospital_id,
+            email=payload.email,
+            actor_id=user.user_id,
+            actor_name=user.name,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/settings/staff-diagnostics/send-recovery")
+def send_staff_recovery_link(
+    payload: StaffRecoveryRequest,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    """Generate a single-use Supabase password recovery link and email it via the connected Gmail account."""
+    require_admin(user, "send staff password recovery link")
+    if user.is_demo:
+        raise HTTPException(status_code=403, detail="Recovery emails are disabled in Judge Demo sessions.")
+    sb = getattr(store, "sb", None)
+    if sb is None:
+        raise HTTPException(status_code=503, detail="Database backend unavailable.")
+
+    target_email = payload.email.strip().lower()
+    mems = (
+        sb.table("memberships")
+        .select("id, display_name, role, department, status")
+        .eq("hospital_id", user.hospital_id)
+        .ilike("email", target_email)
+        .limit(1)
+        .execute()
+        .data
+        or []
+    )
+    if not mems:
+        raise HTTPException(status_code=404, detail="No staff membership found for this email in your workspace.")
+    mem = mems[0]
+    if mem.get("status") == "disabled":
+        raise HTTPException(status_code=409, detail="Cannot send recovery email to a disabled account.")
+
+    gmail_state = get_public_gmail_status(sb, user.hospital_id)
+    if not gmail_state.get("connected"):
+        raise HTTPException(
+            status_code=400,
+            detail="Gmail is not connected. Connect an authorised account before sending a recovery link.",
+        )
+
+    settings = get_settings()
+    fe_base = (settings.frontend_base_url or "https://wardrelay.vercel.app").rstrip("/")
+    recovery_url = generate_staff_recovery_link(sb, target_email, f"{fe_base}/reset-password")
+    role_val = str(mem.get("role") or "nurse")
+    role_label = role_val.replace("_", " ").title()
+    portal_url = get_portal_login_url(role_val)
+    hospital_contact = _resolve_hospital_contact_email(store, user.hospital_id)
+
+    subject, text_body, html_body = render_recovery_email(
+        full_name=str(mem.get("display_name") or target_email),
+        hospital_name=user.hospital_name,
+        role_label=role_label,
+        portal_url=portal_url,
+        recovery_url=recovery_url,
+        hospital_contact_email=hospital_contact,
+    )
+
+    send_res = send_hospital_email(
+        sb,
+        hospital_id=user.hospital_id,
+        recipient_email=target_email,
+        subject=subject,
+        text_body=text_body,
+        html_body=html_body,
+    )
+
+    outbox_row = None
+    if hasattr(store, "create_or_get_outbox_entry"):
+        outbox_row, _ = store.create_or_get_outbox_entry(
+            hospital_id=user.hospital_id,
+            invitation_id=None,
+            idempotency_key=f"recovery-{secrets.token_hex(8)}",
+            kind="test_email",
+            recipient_email=target_email,
+            recipient_role=role_val,
+            recipient_department=str(mem.get("department") or ""),
+            created_by=user.user_id,
+            created_by_name=user.name,
+            sender_email=send_res.get("sender_email"),
+            subject=subject,
+        )
+        if outbox_row and hasattr(store, "update_outbox_entry"):
+            store.update_outbox_entry(
+                outbox_row["id"],
+                status=send_res["status"],
+                sender_email=send_res.get("sender_email"),
+                gmail_message_id=send_res.get("gmail_message_id"),
+                error_code=send_res.get("error_code"),
+                error_message=send_res.get("error_message"),
+            )
+
+    store.add_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="staff_recovery_email_sent" if send_res["status"] == STATUS_SENT else "staff_recovery_email_failed",
+        summary=f"Staff password recovery email to {target_email}: {send_res['status']}",
+    )
+    # NEVER return the recovery link itself to the browser.
+    return {
+        "recipient_email": target_email,
+        "status": send_res["status"],
+        "sender_email": send_res.get("sender_email"),
+        "gmail_message_id": send_res.get("gmail_message_id"),
+        "error_message": send_res.get("error_message"),
+    }
 
 
 # ---------- AI Assist ----------

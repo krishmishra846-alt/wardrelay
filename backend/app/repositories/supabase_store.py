@@ -532,13 +532,29 @@ class SupabaseStore:
     ) -> None:
         existing = (
             self.sb.table("memberships")
-            .select("id")
+            .select("id, status")
             .eq("hospital_id", hospital_id)
             .eq("user_id", user_id)
             .limit(1)
             .execute()
         )
         if existing.data:
+            row = existing.data[0]
+            # Never downgrade an active or disabled membership; keep pending_activation metadata fresh.
+            if row.get("status") == "pending_activation":
+                try:
+                    self.sb.table("memberships").update(
+                        {
+                            "display_name": display_name,
+                            "role": role.value,
+                            "department": department.value,
+                            "assigned_ward_id": assigned_ward_id,
+                            "staff_employee_code": employee_code,
+                            "must_change_password": must_change_password,
+                        }
+                    ).eq("id", row["id"]).execute()
+                except Exception:
+                    pass
             return
         base_payload = {
             "hospital_id": hospital_id,
@@ -668,7 +684,26 @@ class SupabaseStore:
         if model.status == "accepted":
             raise ValueError("This invitation has already been activated.")
         if bool(inv.get("existing_account", False)):
-            raise PermissionError("Existing accounts must sign in with their current password to accept this invitation.")
+            # Allow Scenario D legacy temporary-password accounts stuck in pending_activation
+            # to complete password establishment if they have not been activated yet.
+            allow_legacy_setup = False
+            uid_check = inv.get("provisioned_user_id")
+            if uid_check:
+                try:
+                    m_chk = (
+                        self.sb.table("memberships")
+                        .select("status, must_change_password")
+                        .eq("hospital_id", inv["hospital_id"])
+                        .eq("user_id", uid_check)
+                        .limit(1)
+                        .execute()
+                    )
+                    if m_chk.data and m_chk.data[0].get("status") == "pending_activation":
+                        allow_legacy_setup = True
+                except Exception:
+                    pass
+            if not allow_legacy_setup:
+                raise PermissionError("Existing accounts must sign in with their current password to accept this invitation.")
 
         user_id = inv.get("provisioned_user_id")
         if not user_id:
@@ -863,6 +898,89 @@ class SupabaseStore:
         except Exception:
             return []
 
+    def repair_accepted_membership(
+        self,
+        *,
+        hospital_id: str,
+        email: str,
+        actor_id: str,
+        actor_name: str,
+    ) -> dict:
+        """Idempotently repair a membership stuck in pending_activation after a verified accepted invitation."""
+        normalized = email.strip().lower()
+        mems = (
+            self.sb.table("memberships")
+            .select("*")
+            .eq("hospital_id", hospital_id)
+            .ilike("email", normalized)
+            .limit(1)
+            .execute()
+            .data
+            or []
+        )
+        if not mems:
+            raise ValueError("No staff membership found for this email in this hospital workspace.")
+        mem = mems[0]
+        if mem.get("status") == "disabled":
+            raise PermissionError("Cannot auto-repair a disabled membership. Re-enable it explicitly first.")
+        if mem.get("status") == "active" and not bool(mem.get("must_change_password", False)):
+            return {
+                "status": "already_active",
+                "email": normalized,
+                "role": mem["role"],
+                "department": mem["department"],
+                "membership_status": "active",
+            }
+
+        invs = (
+            self.sb.table("invitations")
+            .select("*")
+            .eq("hospital_id", hospital_id)
+            .ilike("email", normalized)
+            .eq("status", "accepted")
+            .order("accepted_at", desc=True)
+            .limit(1)
+            .execute()
+            .data
+            or []
+        )
+        if not invs:
+            raise ValueError("No accepted invitation found for this email. Send or complete an invitation first.")
+        inv = invs[0]
+        accepted_uid = inv.get("accepted_user_id") or inv.get("provisioned_user_id")
+        if accepted_uid and str(accepted_uid) != str(mem["user_id"]):
+            raise PermissionError("Accepted invitation user ID does not match the membership user ID.")
+
+        patch = {
+            "status": "active",
+            "role": inv["role"],
+            "department": inv["department"],
+            "must_change_password": False,
+        }
+        try:
+            self.sb.table("memberships").update(patch).eq("id", mem["id"]).execute()
+        except Exception:
+            self.sb.table("memberships").update(
+                {"status": "active", "role": inv["role"], "department": inv["department"]}
+            ).eq("id", mem["id"]).execute()
+
+        self.add_audit(
+            hospital_id=hospital_id,
+            actor_id=actor_id,
+            actor_name=actor_name,
+            actor_role="administrator",
+            event_type="membership_repaired",
+            summary=f"Repaired pending membership for {normalized} using accepted invitation ({inv['role']}, {inv['department']})",
+        )
+        return {
+            "status": "repaired",
+            "email": normalized,
+            "role": inv["role"],
+            "department": inv["department"],
+            "membership_status": "active",
+            "must_change_password": False,
+        }
+
     def clear_must_change_password(self, hospital_id: str, user_id: str) -> None:
         try:
             self.sb.table("memberships").update({"must_change_password": False}).eq(
@@ -998,12 +1116,31 @@ class SupabaseStore:
                     "status": "active",
                 }
             ).execute()
+        else:
+            mem = existing.data[0]
+            if mem.get("status") == "disabled":
+                raise PermissionError("Your staff account has been disabled. Contact your hospital administrator.")
+            upd_mem: dict = {
+                "status": "active",
+                "role": inv["role"],
+                "department": inv["department"],
+                "must_change_password": False,
+            }
+            if inv.get("assigned_ward_id"):
+                upd_mem["assigned_ward_id"] = inv["assigned_ward_id"]
+            try:
+                self.sb.table("memberships").update(upd_mem).eq("id", mem["id"]).execute()
+            except Exception:
+                self.sb.table("memberships").update(
+                    {"status": "active", "role": inv["role"], "department": inv["department"]}
+                ).eq("id", mem["id"]).execute()
 
         now_iso = utc_now_iso()
         try:
             self.sb.table("invitations").update(
                 {
                     "status": "accepted",
+                    "delivery_status": "accepted",
                     "accepted_at": now_iso,
                     "accepted_user_id": identity.user_id,
                 }

@@ -2,8 +2,10 @@
 
 import React, { useState } from "react";
 import { useRouter } from "next/navigation";
-import { useRole } from "@/components/providers/role-provider";
+import { apiFetch } from "@/lib/api/client";
+import { getPortalHome, useRole } from "@/components/providers/role-provider";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
+import type { Role } from "@/types/wardrelay";
 
 export default function ResetPasswordPage() {
   const router = useRouter();
@@ -37,7 +39,16 @@ export default function ResetPasswordPage() {
         return;
       }
       toast("Password updated successfully.", "success");
-      router.push("/app/dashboard");
+      try {
+        const me = await apiFetch<{ role: Role | null; onboarded: boolean }>("/api/v1/me");
+        if (me.onboarded && me.role) {
+          router.push(getPortalHome(me.role));
+          return;
+        }
+      } catch {
+        // Fallback to login below
+      }
+      router.push("/login");
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Could not update password.");
     } finally {

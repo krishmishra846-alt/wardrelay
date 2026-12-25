@@ -50,16 +50,21 @@ def provision_staff_auth_account(
     email: str,
     full_name: str,
 ) -> tuple[str, Optional[str], bool]:
-    """Provision a real Supabase Auth account for a new staff member.
+    """Provision or safely reuse a Supabase Auth account for a staff invitation.
 
-    Returns (user_id, temporary_password_or_none, existing_account).
-    - Existing user: returns (existing.id, None, True). Never duplicates or changes password.
-    - New user: sets a cryptographically secure temp password on Supabase Auth with email_confirm=False.
+    Returns (user_id, temporary_password_or_none, existing_confirmed_account).
+    - Scenario A (new user): creates Auth account with email_confirm=False and internal random password -> (uid, temp_pw, False).
+    - Scenario B (existing UNCONFIRMED user who has never signed in): reuses existing Auth ID with NO duplicate,
+      returns (existing.id, None, False) so the invitation link lets them set their own password & confirm email.
+    - Scenario C (existing CONFIRMED user): reuses existing Auth ID, NEVER overwrites their password or duplicates -> (existing.id, None, True).
     """
     normalized_email = email.strip().lower()
     existing = find_auth_user_by_email(sb, normalized_email)
     if existing is not None:
-        return str(existing.id), None, True
+        confirmed_at = getattr(existing, "email_confirmed_at", None) or getattr(existing, "confirmed_at", None)
+        last_sign_in = getattr(existing, "last_sign_in_at", None)
+        is_confirmed = bool(confirmed_at) or bool(last_sign_in)
+        return str(existing.id), None, is_confirmed
 
     temp_password = generate_temp_password()
     created = sb.auth.admin.create_user(
@@ -72,6 +77,29 @@ def provision_staff_auth_account(
     )
     user_id = str(created.user.id)
     return user_id, temp_password, False
+
+
+def generate_staff_recovery_link(sb: Client, email: str, redirect_to: str) -> str:
+    """Generate a single-use Supabase Auth password-recovery action link for an existing staff identity.
+
+    NEVER logs or stores the returned action_link.
+    """
+    res = sb.auth.admin.generate_link(
+        {
+            "type": "recovery",
+            "email": email.strip().lower(),
+            "options": {"redirect_to": redirect_to},
+        }
+    )
+    props = getattr(res, "properties", None)
+    action_link = None
+    if props is not None:
+        action_link = getattr(props, "action_link", None) or (props.get("action_link") if isinstance(props, dict) else None)
+    elif isinstance(res, dict):
+        action_link = (res.get("properties") or {}).get("action_link")
+    if not action_link:
+        raise RuntimeError("Supabase Auth did not return a recovery link.")
+    return str(action_link)
 
 
 def rotate_staff_temp_password(sb: Client, user_id: str) -> str:

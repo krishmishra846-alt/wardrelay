@@ -523,3 +523,59 @@ def compose_invitation_email(
         "ai_error_code": ai_error_code,
         "ai_request_id": corr_id,
     }
+
+
+def render_recovery_email(
+    *,
+    full_name: str,
+    hospital_name: str,
+    role_label: str,
+    portal_url: str,
+    recovery_url: str,
+    hospital_contact_email: Optional[str] = None,
+) -> tuple[str, str, str]:
+    """Build (subject, text_body, html_body) for a staff password setup/recovery email (NO passwords)."""
+    esc = html.escape
+    subject = f"Set Your WardRelay AI Password — {hospital_name} ({role_label})"
+    contact_text = (
+        f"Need assistance? Contact {hospital_contact_email}.\n"
+        if hospital_contact_email
+        else "If you were not expecting this message, contact your hospital administrator.\n"
+    )
+    text_body = (
+        f"Dear {full_name},\n\n"
+        f"A password setup / recovery link was issued for your {role_label} account at {hospital_name} on WardRelay AI.\n\n"
+        f"1. Open this secure single-use link to choose your personal password:\n"
+        f"   {recovery_url}\n"
+        f"2. After setting your password, sign in at your assigned portal:\n"
+        f"   {portal_url}\n\n"
+        f"{contact_text}\n"
+        f"Best regards,\n{hospital_name}"
+    )
+    contact_html = (
+        f'Need help? Contact <a href="mailto:{esc(hospital_contact_email)}" style="color:#147D78;">{esc(hospital_contact_email)}</a>.'
+        if hospital_contact_email
+        else "If you were not expecting this message, contact your hospital administrator."
+    )
+    html_body = (
+        '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"/>'
+        '<meta name="viewport" content="width=device-width,initial-scale=1.0"/></head>'
+        '<body style="margin:0;padding:0;background:#F4F7F6;font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,Arial,sans-serif;color:#192F36;">'
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:28px 12px;"><tr><td align="center">'
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px;background:#FFFFFF;border:1px solid #E3ECE9;border-radius:20px;overflow:hidden;">'
+        '<tr><td style="background:#147D78;padding:24px 28px;color:#FFFFFF;">'
+        f'<div style="font-size:12px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;opacity:0.9;">{esc(hospital_name)}</div>'
+        '<div style="font-size:21px;font-weight:700;margin-top:4px;">Set Your Staff Account Password</div>'
+        '</td></tr>'
+        '<tr><td style="padding:28px;">'
+        f'<p style="margin:0 0 12px;font-size:15px;">Dear {esc(full_name)},</p>'
+        f'<p style="margin:0 0 20px;font-size:14px;line-height:1.6;color:#4A5D63;">Use the secure single-use button below to set your password for your <strong>{esc(role_label)}</strong> account at <strong>{esc(hospital_name)}</strong>.</p>'
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:0 0 20px;"><tr><td align="center">'
+        f'<a href="{esc(recovery_url)}" style="display:inline-block;background:#147D78;color:#FFFFFF;text-decoration:none;font-size:14px;font-weight:700;padding:14px 28px;border-radius:12px;">Set / Reset Password</a>'
+        '</td></tr></table>'
+        f'<p style="margin:0 0 12px;font-size:12px;color:#718389;word-break:break-all;">Fallback link:<br/><a href="{esc(recovery_url)}" style="color:#147D78;">{esc(recovery_url)}</a></p>'
+        f'<p style="margin:0 0 16px;font-size:12px;color:#4A5D63;"><strong>Role Login Portal:</strong> <a href="{esc(portal_url)}" style="color:#147D78;">{esc(portal_url)}</a></p>'
+        f'<div style="border-top:1px solid #E3ECE9;padding-top:14px;font-size:12px;color:#718389;">{contact_html}</div>'
+        '</td></tr></table></td></tr></table></body></html>'
+    )
+    return subject, text_body, html_body

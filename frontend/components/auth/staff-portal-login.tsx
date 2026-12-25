@@ -87,21 +87,41 @@ function StaffPortalLoginInner({
   };
 
   const verifyRoleAndRoute = async () => {
-    const me = await apiFetch<{ role: Role | null; onboarded: boolean }>("/api/v1/me");
+    const me = await apiFetch<{
+      role: Role | null;
+      onboarded: boolean;
+      membership_status?: string | null;
+      pending_invitation_status?: string | null;
+      must_change_password?: boolean;
+    }>("/api/v1/me");
     await refreshSession();
+    if (me.membership_status === "disabled") {
+      setErrorMsg("Your staff account has been disabled. Contact your hospital administrator.");
+      return;
+    }
+    if (me.membership_status === "pending_activation") {
+      setErrorMsg("Your staff account is not active yet. Contact your hospital administrator.");
+      return;
+    }
     if (!me.onboarded || !me.role) {
-      setErrorMsg(
-        "Your account is not linked to an active hospital workspace yet. Open your invitation link to activate access."
-      );
+      if (me.pending_invitation_status === "expired") {
+        setErrorMsg("Your invitation has expired. Contact your hospital administrator for a new invitation.");
+      } else if (me.pending_invitation_status === "revoked") {
+        setErrorMsg("Your invitation was revoked. Contact your hospital administrator.");
+      } else if (me.pending_invitation_status === "pending") {
+        setErrorMsg("Complete your staff invitation before logging in.");
+      } else {
+        setErrorMsg("Your staff account is not active yet. Contact your hospital administrator.");
+      }
+      return;
+    }
+    if (me.must_change_password) {
+      router.push("/account/first-login-password");
       return;
     }
     if (me.role !== expectedRole) {
       setMismatchRole(me.role);
-      setErrorMsg(
-        `This account has the ${ROLE_META[me.role]?.label || me.role} role, not ${
-          ROLE_META[expectedRole]?.label
-        }. Open your authorized portal or switch accounts.`
-      );
+      setErrorMsg(`This account does not have access to the ${ROLE_META[expectedRole]?.label} portal.`);
       return;
     }
     toast(`Signed in to ${portalTitle}.`, "success");
@@ -112,7 +132,8 @@ function StaffPortalLoginInner({
     e.preventDefault();
     setErrorMsg(null);
     setMismatchRole(null);
-    if (!email.includes("@") || password.length < 6) {
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!normalizedEmail.includes("@") || password.length < 6) {
       setErrorMsg("Enter a valid invited work email and password.");
       return;
     }
@@ -124,16 +145,25 @@ function StaffPortalLoginInner({
     setLoading(true);
     try {
       const { error } = await supabase.auth.signInWithPassword({
-        email: email.trim(),
+        email: normalizedEmail,
         password,
       });
       if (error) {
-        setErrorMsg(error.message);
+        const msg = error.message.toLowerCase();
+        if (msg.includes("invalid login credentials")) {
+          setErrorMsg("Email or password is incorrect.");
+        } else if (msg.includes("email not confirmed")) {
+          setErrorMsg("Complete your staff invitation before logging in.");
+        } else if (msg.includes("user is banned")) {
+          setErrorMsg("Your staff account has been disabled. Contact your hospital administrator.");
+        } else {
+          setErrorMsg(error.message);
+        }
         return;
       }
       await verifyRoleAndRoute();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Sign in failed.");
+      setErrorMsg(err instanceof Error ? err.message : "Sign in failed. Please try again.");
     } finally {
       setLoading(false);
     }
