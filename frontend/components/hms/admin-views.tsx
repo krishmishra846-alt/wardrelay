@@ -2,18 +2,22 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
-import { Copy, Plus } from "lucide-react";
+import { Copy } from "lucide-react";
 import { apiFetch } from "@/lib/api/client";
 import { ROLE_META, useRole } from "@/components/providers/role-provider";
 import { ManualInvitationComposer } from "@/components/invitations/manual-invitation-composer";
 import { GmailIntegrationPanel } from "@/components/invitations/gmail-integration-panel";
 import { StaffDiagnosticsPanel } from "@/components/invitations/staff-diagnostics-panel";
+import { AdminSettingsView } from "@/components/hms/admin-settings-view";
+import { DepartmentMessagesView } from "@/components/hms/department-orders-panel";
+import { PatientRegistrationPanel } from "@/components/hms/patient-registration-panel";
 import { HmsBadge, HmsCard, HmsError, HmsKpiGrid, HmsPageHeader, HmsProfileView } from "@/components/hms/hms-ui";
 import type {
   HmsAdmission,
   HmsAlert,
   HmsAppointment,
   HmsBed,
+  HmsDepartment,
   HmsInvoice,
   HmsMedicine,
   HmsPatient,
@@ -51,6 +55,7 @@ export function AdminView({ section }: { section: string }) {
   const [admissions, setAdmissions] = useState<HmsAdmission[]>([]);
   const [wards, setWards] = useState<HmsWard[]>([]);
   const [beds, setBeds] = useState<HmsBed[]>([]);
+  const [departments, setDepartments] = useState<HmsDepartment[]>([]);
   const [members, setMembers] = useState<TeamMember[]>([]);
   const [invitations, setInvitations] = useState<InvitationItem[]>([]);
   const [invoices, setInvoices] = useState<HmsInvoice[]>([]);
@@ -59,8 +64,6 @@ export function AdminView({ section }: { section: string }) {
   const [audits, setAudits] = useState<AuditEvent[]>([]);
 
   // Forms
-  const [patName, setPatName] = useState("");
-  const [patUhid, setPatUhid] = useState("");
   const [invName, setInvName] = useState("");
   const [invEmail, setInvEmail] = useState("");
   const [invRole, setInvRole] = useState<Role>("ward_coordinator");
@@ -72,6 +75,12 @@ export function AdminView({ section }: { section: string }) {
   const [wardRate, setWardRate] = useState("2500");
   const [bedWardId, setBedWardId] = useState("");
   const [bedNumber, setBedNumber] = useState("");
+  const [bedError, setBedError] = useState<string | null>(null);
+  const [editingBedId, setEditingBedId] = useState<string | null>(null);
+  const [editingBedNumber, setEditingBedNumber] = useState("");
+  const [editingBedError, setEditingBedError] = useState<string | null>(null);
+  const [newDeptName, setNewDeptName] = useState("");
+  const [deptError, setDeptError] = useState<string | null>(null);
   const [docName, setDocName] = useState("");
   const [docSpecialty, setDocSpecialty] = useState("General Medicine");
 
@@ -86,13 +95,16 @@ export function AdminView({ section }: { section: string }) {
       if (section === "patients") setPatients(await apiFetch<HmsPatient[]>("/api/v1/hms/patients"));
       if (section === "appointments") setAppointments(await apiFetch<HmsAppointment[]>("/api/v1/hms/appointments"));
       if (section === "admissions") setAdmissions(await apiFetch<HmsAdmission[]>("/api/v1/hms/admissions"));
-      if (section === "beds" || section === "departments") {
+      if (section === "beds") {
         const [w, b] = await Promise.all([
           apiFetch<HmsWard[]>("/api/v1/hms/wards"),
           apiFetch<HmsBed[]>("/api/v1/hms/beds"),
         ]);
         setWards(w);
         setBeds(b);
+      }
+      if (section === "departments") {
+        setDepartments(await apiFetch<HmsDepartment[]>("/api/v1/hms/departments"));
       }
       if (section === "staff") setMembers(await apiFetch<TeamMember[]>("/api/v1/settings/team"));
       if (section === "invitations") {
@@ -115,7 +127,7 @@ export function AdminView({ section }: { section: string }) {
 
   useEffect(() => {
     let active = true;
-    if (section === "profile" || section === "settings") {
+    if (section === "profile" || section === "settings" || section === "messages") {
       return;
     }
     const timer = setTimeout(() => {
@@ -131,54 +143,13 @@ export function AdminView({ section }: { section: string }) {
     return <HmsProfileView portalLabel="Administrator Portal" />;
   }
 
-  if (section === "settings") {
-    return (
-      <div>
-        <HmsPageHeader title="System Settings" subtitle="Hospital configuration, checklist templates, and access controls." />
-        <HmsCard className="p-6 space-y-3">
-          <p className="text-sm text-[#718389]">
-            Manage hospital profile, discharge-readiness checklist rules, and workspace security from the unified Settings hub.
-          </p>
-          <div className="flex flex-wrap gap-2">
-            <Link href="/app/settings" className="inline-flex min-h-[42px] items-center rounded-xl bg-[#147D78] px-4 text-sm font-semibold text-white">
-              Open Workspace Settings
-            </Link>
-            <Link href="/admin/invitations" className="inline-flex min-h-[42px] items-center rounded-xl border border-[#E3ECE9] bg-white px-4 text-sm font-semibold text-[#192F36]">
-              Manage Staff Invitations
-            </Link>
-          </div>
-        </HmsCard>
-      </div>
-    );
+  if (section === "messages") {
+    return <DepartmentMessagesView portalLabel="Administrator Portal" />;
   }
 
-  const handleRegisterPatient = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      await apiFetch("/api/v1/hms/patients", {
-        method: "POST",
-        body: JSON.stringify({ display_name: patName, uhid: patUhid }),
-      });
-      toast("Patient registered successfully.", "success");
-      setPatName("");
-      setPatUhid("");
-      void loadData();
-    } catch (err) {
-      toast(err instanceof Error ? err.message : "Could not register patient.", "error");
-    }
-  };
-
-  const handleGenerateCode = async (patientId: string) => {
-    try {
-      const res = await apiFetch<{ uhid: string; verification_code: string }>(
-        `/api/v1/hms/patients/${patientId}/generate-link-code`,
-        { method: "POST" }
-      );
-      toast(`One-time link code for ${res.uhid}: ${res.verification_code}`, "info");
-    } catch (err) {
-      toast(err instanceof Error ? err.message : "Failed to generate link code.", "error");
-    }
-  };
+  if (section === "settings") {
+    return <AdminSettingsView />;
+  }
 
   const handleInvite = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -246,6 +217,7 @@ export function AdminView({ section }: { section: string }) {
 
   const handleCreateBed = async (e: React.FormEvent) => {
     e.preventDefault();
+    setBedError(null);
     try {
       await apiFetch("/api/v1/hms/beds", {
         method: "POST",
@@ -255,7 +227,45 @@ export function AdminView({ section }: { section: string }) {
       setBedNumber("");
       void loadData();
     } catch (err) {
-      toast(err instanceof Error ? err.message : "Could not add bed.", "error");
+      const msg = err instanceof Error ? err.message : "Could not add bed.";
+      setBedError(msg);
+      toast(msg, "error");
+    }
+  };
+
+  const handleUpdateBed = async (bedId: string) => {
+    setEditingBedError(null);
+    try {
+      await apiFetch(`/api/v1/hms/beds/${bedId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ bed_number: editingBedNumber }),
+      });
+      toast("Bed number updated.", "success");
+      setEditingBedId(null);
+      setEditingBedNumber("");
+      void loadData();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not update bed.";
+      setEditingBedError(msg);
+      toast(msg, "error");
+    }
+  };
+
+  const handleCreateDepartment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setDeptError(null);
+    try {
+      await apiFetch("/api/v1/hms/departments", {
+        method: "POST",
+        body: JSON.stringify({ name: newDeptName }),
+      });
+      toast("Department created.", "success");
+      setNewDeptName("");
+      void loadData();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not create department.";
+      setDeptError(msg);
+      toast(msg, "error");
     }
   };
 
@@ -350,40 +360,14 @@ export function AdminView({ section }: { section: string }) {
   if (section === "patients") {
     return (
       <div>
-        <HmsPageHeader title="Hospital Patients" subtitle="Register patients and issue one-time UHID verification codes for the Patient Portal." onRefresh={() => void loadData()} loading={loading} />
+        <HmsPageHeader
+          title="Hospital Patients"
+          subtitle="Register patients with automatic UHID generation and secure Gmail activation codes."
+          onRefresh={() => void loadData()}
+          loading={loading}
+        />
         <HmsError message={error} />
-        <HmsCard title="Register Patient" className="mb-6 p-5">
-          <form onSubmit={handleRegisterPatient} className="flex flex-wrap gap-3">
-            <input required value={patName} onChange={(e) => setPatName(e.target.value)} placeholder="Patient full name" className="rounded-xl border border-[#E3ECE9] px-3 py-2 text-sm flex-1 min-w-[200px]" />
-            <input required value={patUhid} onChange={(e) => setPatUhid(e.target.value)} placeholder="UHID (e.g. WR-UHID-1001)" className="rounded-xl border border-[#E3ECE9] px-3 py-2 text-sm w-56" />
-            <button type="submit" className="inline-flex items-center gap-1.5 rounded-xl bg-[#147D78] text-white px-4 py-2 text-sm font-semibold">
-              <Plus className="h-4 w-4" /> Register
-            </button>
-          </form>
-        </HmsCard>
-        <HmsCard title={`Patients (${patients.length})`}>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead className="bg-[#F4F7F6] border-b border-[#E3ECE9] text-[11px] uppercase text-[#718389]">
-                <tr><th className="py-3 px-4">Name</th><th className="py-3 px-4">UHID</th><th className="py-3 px-4">Portal Status</th><th className="py-3 px-4 text-right">Action</th></tr>
-              </thead>
-              <tbody className="divide-y divide-[#E3ECE9]">
-                {patients.map((p) => (
-                  <tr key={p.id}>
-                    <td className="py-3 px-4 font-medium text-[#192F36]">{p.synthetic_display_name}</td>
-                    <td className="py-3 px-4 font-mono text-xs text-[#718389]">{p.uhid || p.synthetic_patient_code}</td>
-                    <td className="py-3 px-4"><HmsBadge status={p.linked_user_id ? "ACTIVE" : "PENDING"} /></td>
-                    <td className="py-3 px-4 text-right">
-                      <button type="button" onClick={() => void handleGenerateCode(p.id)} className="rounded-lg border border-[#E3ECE9] px-3 py-1 text-xs font-medium hover:bg-[#F0F8F5]">
-                        Issue Link Code
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </HmsCard>
+        <PatientRegistrationPanel patients={patients} onChanged={() => void loadData()} />
       </div>
     );
   }
@@ -495,10 +479,90 @@ export function AdminView({ section }: { section: string }) {
     );
   }
 
-  if (section === "beds" || section === "departments") {
+  if (section === "departments") {
     return (
       <div>
-        <HmsPageHeader title="Wards & Beds" subtitle="Configure hospital wards, daily room rates, and bed inventory." onRefresh={() => void loadData()} loading={loading} />
+        <HmsPageHeader
+          title="Hospital Departments"
+          subtitle="Manage real hospital departments, active assigned staff, and quick order routing."
+          onRefresh={() => void loadData()}
+          loading={loading}
+          actions={
+            <Link
+              href="/admin/settings?tab=orders"
+              className="rounded-xl bg-[#147D78] hover:bg-[#105F5B] text-white px-3.5 py-2 text-xs font-semibold"
+            >
+              Send Department Order
+            </Link>
+          }
+        />
+        <HmsError message={error} />
+        <HmsCard title="Add Department" className="mb-6 p-5">
+          <form onSubmit={handleCreateDepartment} className="flex flex-wrap items-start gap-3">
+            <div className="flex-1 min-w-[240px]">
+              <input
+                required
+                value={newDeptName}
+                onChange={(e) => {
+                  setNewDeptName(e.target.value);
+                  if (deptError) setDeptError(null);
+                }}
+                placeholder="Department name (e.g. Radiology, Transport)"
+                className={`w-full rounded-xl border px-3 py-2 text-sm ${deptError ? "border-red-400 bg-red-50/40" : "border-[#E3ECE9]"}`}
+              />
+              {deptError && (
+                <p role="alert" className="mt-1 text-xs text-red-700 font-medium">
+                  {deptError}
+                </p>
+              )}
+            </div>
+            <button type="submit" className="rounded-xl bg-[#147D78] hover:bg-[#105F5B] text-white px-4 py-2 text-sm font-semibold">
+              Add Department
+            </button>
+          </form>
+        </HmsCard>
+        <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+          {departments.length === 0 ? (
+            <HmsCard className="p-6 text-xs text-[#718389] md:col-span-2 lg:col-span-3">
+              No departments configured yet.
+            </HmsCard>
+          ) : (
+            departments.map((d) => (
+              <HmsCard
+                key={d.id}
+                title={d.name}
+                subtitle={`${d.staff_count} active staff member${d.staff_count === 1 ? "" : "s"}`}
+              >
+                <div className="p-4 space-y-2">
+                  {d.staff.length === 0 ? (
+                    <p className="text-xs text-[#718389]">No active staff assigned yet.</p>
+                  ) : (
+                    d.staff.map((st) => (
+                      <div key={st.user_id} className="rounded-lg border border-[#E3ECE9] bg-[#F4F7F6]/60 px-3 py-2 text-xs">
+                        <div className="font-semibold text-[#192F36]">{st.display_name}</div>
+                        <div className="text-[#718389]">{ROLE_META[st.role as Role]?.label || st.role} • {st.email}</div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </HmsCard>
+            ))
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (section === "beds") {
+    const wardMap = new Map(wards.map((w) => [w.id, w]));
+    return (
+      <div>
+        <HmsPageHeader
+          title="Wards & Beds"
+          subtitle="Configure hospital wards, daily room rates, and hospital-wide unique bed numbers."
+          onRefresh={() => void loadData()}
+          loading={loading}
+        />
         <HmsError message={error} />
         <div className="grid gap-6 md:grid-cols-2 mb-6">
           <HmsCard title="Create Ward" className="p-5">
@@ -508,28 +572,89 @@ export function AdminView({ section }: { section: string }) {
                 <input required value={wardCode} onChange={(e) => setWardCode(e.target.value)} placeholder="Code (e.g. GWA)" className="rounded-xl border border-[#E3ECE9] px-3 py-2 text-sm" />
                 <input required type="number" value={wardRate} onChange={(e) => setWardRate(e.target.value)} placeholder="Daily Rate INR" className="rounded-xl border border-[#E3ECE9] px-3 py-2 text-sm" />
               </div>
-              <button type="submit" className="rounded-xl bg-[#147D78] text-white px-4 py-2 text-sm font-semibold">Add Ward</button>
+              <button type="submit" className="rounded-xl bg-[#147D78] hover:bg-[#105F5B] text-white px-4 py-2 text-sm font-semibold">Add Ward</button>
             </form>
           </HmsCard>
-          <HmsCard title="Add Bed" className="p-5">
+          <HmsCard title="Add Bed" subtitle="Bed numbers are enforced as unique across all wards in this hospital." className="p-5">
             <form onSubmit={handleCreateBed} className="space-y-3">
               <select required value={bedWardId} onChange={(e) => setBedWardId(e.target.value)} className="w-full rounded-xl border border-[#E3ECE9] px-3 py-2 text-sm bg-white">
                 <option value="">Select ward...</option>
                 {wards.map((w) => <option key={w.id} value={w.id}>{w.name} ({w.code})</option>)}
               </select>
-              <input required value={bedNumber} onChange={(e) => setBedNumber(e.target.value)} placeholder="Bed number (e.g. A-101)" className="w-full rounded-xl border border-[#E3ECE9] px-3 py-2 text-sm" />
-              <button type="submit" className="rounded-xl bg-[#147D78] text-white px-4 py-2 text-sm font-semibold">Add Bed</button>
+              <div>
+                <input
+                  required
+                  value={bedNumber}
+                  onChange={(e) => {
+                    setBedNumber(e.target.value);
+                    if (bedError) setBedError(null);
+                  }}
+                  placeholder="Bed number (e.g. A-101)"
+                  className={`w-full rounded-xl border px-3 py-2 text-sm ${bedError ? "border-red-400 bg-red-50/40" : "border-[#E3ECE9]"}`}
+                />
+                {bedError && (
+                  <p role="alert" className="mt-1.5 text-xs font-medium text-red-700">
+                    {bedError}
+                  </p>
+                )}
+              </div>
+              <button type="submit" className="rounded-xl bg-[#147D78] hover:bg-[#105F5B] text-white px-4 py-2 text-sm font-semibold">Add Bed</button>
             </form>
           </HmsCard>
         </div>
         <HmsCard title={`Beds (${beds.length})`}>
+          {editingBedError && (
+            <div role="alert" className="mx-5 mt-4 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-800">
+              {editingBedError}
+            </div>
+          )}
           <div className="grid gap-3 p-5 sm:grid-cols-3 lg:grid-cols-5">
-            {beds.map((b) => (
-              <div key={b.id} className="rounded-xl border border-[#E3ECE9] p-3 text-center space-y-1">
-                <div className="font-semibold text-sm text-[#192F36]">{b.bed_number}</div>
-                <HmsBadge status={b.status} />
-              </div>
-            ))}
+            {beds.map((b) => {
+              const ward = wardMap.get(b.ward_id);
+              const isEditing = editingBedId === b.id;
+              return (
+                <div key={b.id} className="rounded-xl border border-[#E3ECE9] p-3 text-center space-y-2">
+                  {isEditing ? (
+                    <div className="space-y-1.5">
+                      <input
+                        value={editingBedNumber}
+                        onChange={(e) => setEditingBedNumber(e.target.value)}
+                        className="w-full rounded-lg border border-[#147D78] px-2 py-1 text-xs text-center"
+                      />
+                      <div className="flex gap-1 justify-center">
+                        <button
+                          type="button"
+                          onClick={() => void handleUpdateBed(b.id)}
+                          className="rounded-md bg-[#147D78] text-white px-2 py-0.5 text-[10px] font-semibold"
+                        >
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => { setEditingBedId(null); setEditingBedError(null); }}
+                          className="rounded-md border border-[#E3ECE9] px-2 py-0.5 text-[10px]"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="font-semibold text-sm text-[#192F36]">{b.bed_number}</div>
+                      {ward && <div className="text-[10px] text-[#718389]">{ward.code}</div>}
+                      <HmsBadge status={b.status} />
+                      <button
+                        type="button"
+                        onClick={() => { setEditingBedId(b.id); setEditingBedNumber(b.bed_number); setEditingBedError(null); }}
+                        className="block w-full text-[10px] text-[#147D78] hover:underline pt-0.5"
+                      >
+                        Edit number
+                      </button>
+                    </>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </HmsCard>
       </div>

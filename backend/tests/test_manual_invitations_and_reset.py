@@ -350,9 +350,9 @@ def test_factory_reset_guards_preview_backup_and_selective_deletion(monkeypatch)
     assert "judge1@demo.wardrelay" not in remaining_emails
     assert "qa@example.com" not in remaining_emails
 
-    # 3. Migration audit retains all 8 numbered migrations
+    # 3. Migration audit retains all 9 numbered migrations
     audit = get_migration_audit()
-    assert audit["total_migrations"] == 8
+    assert audit["total_migrations"] == 9
     assert audit["obsolete_files_found"] == 0
 
 

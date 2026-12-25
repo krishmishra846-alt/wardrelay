@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import { ArrowDown, ArrowUp, Copy, UserPlus } from "lucide-react";
 import { ROLE_META, useRole } from "@/components/providers/role-provider";
 import {
@@ -15,6 +16,7 @@ import { apiFetch } from "@/lib/api/client";
 import { GmailIntegrationPanel } from "@/components/invitations/gmail-integration-panel";
 import { StaffDiagnosticsPanel } from "@/components/invitations/staff-diagnostics-panel";
 import { ManualInvitationComposer } from "@/components/invitations/manual-invitation-composer";
+import { SendDepartmentOrderCard } from "@/components/hms/department-orders-panel";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 import type {
   ChecklistRule,
@@ -27,7 +29,14 @@ import type {
 } from "@/types/wardrelay";
 
 export default function SettingsPage() {
+  const router = useRouter();
   const { role, user, isDemoSession, signOut, toast } = useRole();
+
+  useEffect(() => {
+    if (role === "administrator" && !isDemoSession && user) {
+      router.replace("/admin/settings");
+    }
+  }, [role, isDemoSession, user, router]);
 
   const [tab, setTab] = useState<"rules" | "team" | "hospital" | "profile">("rules");
   const [rules, setRules] = useState<ChecklistRule[]>([]);
@@ -36,9 +45,6 @@ export default function SettingsPage() {
   const [hospital, setHospital] = useState<HospitalProfile | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const [newTitle, setNewTitle] = useState("");
-  const [newReqType, setNewReqType] = useState("document_present");
-  const [newDept, setNewDept] = useState<DepartmentName>("Nursing");
   const [confirmDeactivate, setConfirmDeactivate] = useState<ChecklistRule | null>(null);
 
   // Invite form & Gmail integration
@@ -88,32 +94,6 @@ export default function SettingsPage() {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [role]);
-
-  const handleSaveRule = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newTitle.trim()) {
-      toast("Rule title is required.", "error");
-      return;
-    }
-    try {
-      await apiFetch("/api/v1/settings/checklist-rules", {
-        method: "PATCH",
-        body: JSON.stringify({
-          title: newTitle.trim(),
-          requirement_type: newReqType,
-          owner_department: newDept,
-          required: true,
-          human_confirmation_required: true,
-          active: true,
-        }),
-      });
-      toast("Checklist rule saved and audited.", "success");
-      setNewTitle("");
-      load();
-    } catch (err) {
-      toast(err instanceof Error ? err.message : "Failed to save rule", "error");
-    }
-  };
 
   const handleToggleRule = async (rule: ChecklistRule) => {
     try {
@@ -457,67 +437,9 @@ export default function SettingsPage() {
             )}
           </Card>
 
-          <Card className="lg:col-span-5 p-5 bg-[#F0F8F5] border-[#CFE5DF]">
-            <h2 className="text-base font-semibold text-[#192F36]">Add checklist rule</h2>
-            <p className="text-xs text-[#718389] mt-1 mb-4">
-              {isAdmin
-                ? "Add a hospital-configured administrative requirement."
-                : "Read-only for non-administrator roles."}
-            </p>
-            <form onSubmit={handleSaveRule} className="space-y-3">
-              <div>
-                <label className="block text-xs font-medium text-[#192F36] mb-1">Rule title</label>
-                <input
-                  type="text"
-                  disabled={!isAdmin}
-                  value={newTitle}
-                  onChange={(e) => setNewTitle(e.target.value)}
-                  placeholder="e.g. Transport desk sign-off"
-                  className="w-full rounded-xl border border-[#E3ECE9] bg-white px-3 py-2 text-sm disabled:opacity-50"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-[#192F36] mb-1">
-                  Requirement type
-                </label>
-                <select
-                  disabled={!isAdmin}
-                  value={newReqType}
-                  onChange={(e) => setNewReqType(e.target.value)}
-                  className="w-full rounded-xl border border-[#E3ECE9] bg-white px-3 py-2 text-sm disabled:opacity-50"
-                >
-                  <option value="document_present">Document present</option>
-                  <option value="attestation">Department attestation</option>
-                  <option value="billing_settlement">Billing settlement</option>
-                  <option value="packet_check">Packet check</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-[#192F36] mb-1">
-                  Owner department
-                </label>
-                <select
-                  disabled={!isAdmin}
-                  value={newDept}
-                  onChange={(e) => setNewDept(e.target.value as DepartmentName)}
-                  className="w-full rounded-xl border border-[#E3ECE9] bg-white px-3 py-2 text-sm disabled:opacity-50"
-                >
-                  <option value="Nursing">Nursing</option>
-                  <option value="Pharmacy">Pharmacy</option>
-                  <option value="Billing">Billing</option>
-                  <option value="Coordination">Coordination</option>
-                  <option value="Documents">Documents</option>
-                </select>
-              </div>
-              <button
-                type="submit"
-                disabled={!isAdmin}
-                className="w-full min-h-[44px] rounded-xl bg-[#147D78] hover:bg-[#105F5B] text-sm font-semibold text-white disabled:opacity-50"
-              >
-                Save rule
-              </button>
-            </form>
-          </Card>
+          <div className="lg:col-span-5">
+            <SendDepartmentOrderCard />
+          </div>
         </div>
       ) : activeTab === "team" ? (
         composerInvite ? (

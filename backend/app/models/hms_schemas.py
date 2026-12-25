@@ -4,11 +4,11 @@ from pydantic import BaseModel, Field
 
 class CreatePatientRequest(BaseModel):
     display_name: str = Field(min_length=2, max_length=120)
-    uhid: str = Field(min_length=3, max_length=40)
+    email: str = Field(min_length=5, max_length=200)
+    uhid: Optional[str] = Field(default=None, max_length=40)
     date_of_birth: Optional[str] = None
     gender: Optional[str] = None
     phone: Optional[str] = None
-    email: Optional[str] = None
     blood_group: Optional[str] = None
     emergency_contact: Optional[str] = None
 
@@ -28,7 +28,35 @@ class CreateWardRequest(BaseModel):
 
 class CreateBedRequest(BaseModel):
     ward_id: str
-    bed_number: str = Field(min_length=1, max_length=20)
+    bed_number: str = Field(min_length=1, max_length=32)
+
+
+class UpdateBedRequest(BaseModel):
+    bed_number: Optional[str] = Field(default=None, min_length=1, max_length=32)
+    ward_id: Optional[str] = None
+    status: Optional[str] = Field(
+        default=None,
+        pattern="^(AVAILABLE|OCCUPIED|PENDING_CLEANING|MAINTENANCE)$",
+    )
+
+
+class CreateDepartmentRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+
+
+class CreateDepartmentOrderRequest(BaseModel):
+    recipient_department: str = Field(min_length=2, max_length=80)
+    recipient_user_id: str = Field(min_length=1, max_length=120)
+    subject: str = Field(min_length=2, max_length=160)
+    message_body: str = Field(min_length=2, max_length=4000)
+    priority: str = Field(default="normal", pattern="^(low|normal|high|urgent)$")
+    related_patient_id: Optional[str] = None
+    related_admission_id: Optional[str] = None
+    due_at: Optional[str] = None
+
+
+class UpdateDepartmentOrderStatusRequest(BaseModel):
+    status: str = Field(pattern="^(READ|ACKNOWLEDGED|IN_PROGRESS|COMPLETED|CANCELLED)$")
 
 
 class CreateDoctorRequest(BaseModel):

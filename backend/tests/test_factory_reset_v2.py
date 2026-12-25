@@ -280,9 +280,9 @@ def test_mode_b_full_reset_preserves_config_unknown_users_and_reports_results(mo
     assert len(sb.data["maintenance_reset_reports"]) == 1
     assert sb.data["maintenance_reset_reports"][0]["final_status"] == "completed"
 
-    # Migrations 001..008 preserved
+    # Migrations 001..009 preserved
     mig = get_migration_audit()
-    assert mig["total_migrations"] == 8
+    assert mig["total_migrations"] == 9
 
 
 def test_mode_b_reports_partial_failure_accurately(monkeypatch):

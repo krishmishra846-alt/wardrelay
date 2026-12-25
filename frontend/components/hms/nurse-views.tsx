@@ -5,6 +5,7 @@ import Link from "next/link";
 import { apiFetch } from "@/lib/api/client";
 import { useRole } from "@/components/providers/role-provider";
 import { HmsBadge, HmsCard, HmsError, HmsKpiGrid, HmsPageHeader, HmsProfileView } from "@/components/hms/hms-ui";
+import { DepartmentMessagesView } from "@/components/hms/department-orders-panel";
 import type { HmsAdmission, HmsAlert, HmsCarePlan, HmsMAR, HmsNursingNote, HmsPatient, HmsVital } from "@/types/hms";
 
 interface NurseDash {
@@ -75,12 +76,13 @@ export function NurseView({ section, patientId }: { section: string; patientId?:
   }, [patientId]);
 
   useEffect(() => {
-    if (section === "profile") return;
+    if (section === "profile" || section === "messages") return;
     const t = setTimeout(() => void loadData(), 0);
     return () => clearTimeout(t);
   }, [section, loadData]);
 
   if (section === "profile") return <HmsProfileView portalLabel="Nurse Portal" />;
+  if (section === "messages") return <DepartmentMessagesView portalLabel="Nurse Portal" />;
 
   const handleRecordVitals = async (e: React.FormEvent) => {
     e.preventDefault();

@@ -75,7 +75,7 @@ _OPERATIONAL_TABLES_FK_ORDER = [
 ]
 
 # Authoritative FK-safe child-to-parent deletion order for Mode C (Complete Database Wipe).
-# Covers ALL 40 application-owned mutable tables across migrations 001–008.
+# Covers ALL 43 application-owned mutable tables across migrations 001–009.
 # Only maintenance_reset_reports is preserved outside the deletion set.
 _COMPLETE_WIPE_TABLES_FK_ORDER = [
     "payment_records",
@@ -94,6 +94,7 @@ _COMPLETE_WIPE_TABLES_FK_ORDER = [
     "care_plans",
     "vitals",
     "encounters",
+    "department_orders",
     "admissions",
     "appointments",
     "beds",
@@ -108,8 +109,10 @@ _COMPLETE_WIPE_TABLES_FK_ORDER = [
     "document_extractions",
     "documents",
     "discharge_cases",
-    "patients",
+    "patient_verification_challenges",
+    "hospital_uhid_counters",
     "invitation_email_outbox",
+    "patients",
     "invitations",
     "oauth_states",
     "mail_integrations",
@@ -130,6 +133,9 @@ _TABLE_CATEGORIES: dict[str, str] = {
     "doctors": "Hospital configuration",
     "memberships": "Staff memberships",
     "patients": "Patient records",
+    "patient_verification_challenges": "Patient records",
+    "hospital_uhid_counters": "Patient records",
+    "department_orders": "Department orders and messages",
     "appointments": "Appointments",
     "admissions": "Admissions",
     "encounters": "Clinical records",

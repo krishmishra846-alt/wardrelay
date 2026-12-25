@@ -1,5 +1,5 @@
-import secrets
-from datetime import date, datetime, timezone
+import re
+from datetime import datetime, timezone, date
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
@@ -14,6 +14,8 @@ from app.models.hms_schemas import (
     CreateBatchRequest,
     CreateBedRequest,
     CreateCarePlanRequest,
+    CreateDepartmentOrderRequest,
+    CreateDepartmentRequest,
     CreateDoctorRequest,
     CreateEncounterRequest,
     CreateMedicineRequest,
@@ -29,6 +31,8 @@ from app.models.hms_schemas import (
     RecordVitalsRequest,
     SettleInvoiceRequest,
     UpdateAppointmentRequest,
+    UpdateBedRequest,
+    UpdateDepartmentOrderStatusRequest,
     UpdateInsuranceRequest,
     UpdateMARRequest,
     UpdateOrderRequest,
@@ -49,8 +53,43 @@ from app.services.hms_workflows import (
     workflow_return_medicine,
     workflow_settle_invoice,
 )
+from app.services.patient_activation_service import (
+    RESEND_LIMIT_PER_HOUR,
+    allocate_atomic_uhid,
+    count_recent_patient_emails,
+    issue_and_send_patient_activation,
+    mask_email,
+    normalize_email,
+    verify_verification_code,
+)
 
 hms_router = APIRouter()
+
+DUPLICATE_BED_MESSAGE = "This bed number already exists in this hospital. Please use a different bed number."
+
+
+def _normalize_bed_number(raw: str) -> str:
+    cleaned = re.sub(r"\s+", " ", (raw or "").strip()).upper()
+    if not cleaned:
+        raise HTTPException(status_code=422, detail="Bed number cannot be empty.")
+    if len(cleaned) > 32 or any(ord(ch) < 32 for ch in cleaned):
+        raise HTTPException(status_code=422, detail="Invalid bed number format.")
+    return cleaned
+
+
+def _get_hospital_name(store: HmsSupabaseStore, hospital_id: str) -> str:
+    try:
+        res = store.sb.table("hospitals").select("name").eq("id", hospital_id).limit(1).execute()
+        if res.data and res.data[0].get("name"):
+            return str(res.data[0]["name"])
+    except Exception:
+        pass
+    return "Your Hospital"
+
+
+def _is_unique_violation(exc: Exception) -> bool:
+    txt = str(exc).lower()
+    return "23505" in txt or "duplicate key" in txt or "unique constraint" in txt or "unique index" in txt
 
 
 def _today_prefix() -> str:
@@ -326,7 +365,38 @@ def list_patients(
     if user.role == Role.patient:
         p = store.get_row("patients", user.hospital_id, user.linked_patient_id or "")
         return [p] if p else []
-    return store.list_rows("patients", user.hospital_id)
+    rows = store.list_rows("patients", user.hospital_id)
+    latest_email: dict[str, dict] = {}
+    try:
+        outbox_res = (
+            store.sb.table("invitation_email_outbox")
+            .select("patient_id, status, sent_at, created_at, last_error_message")
+            .eq("hospital_id", user.hospital_id)
+            .eq("kind", "patient_activation")
+            .order("created_at", desc=True)
+            .execute()
+        )
+        for o in list(outbox_res.data or []):
+            pid = o.get("patient_id")
+            if pid and pid not in latest_email:
+                latest_email[str(pid)] = o
+    except Exception:
+        pass
+    enriched = []
+    for r in rows:
+        meta = latest_email.get(str(r["id"]))
+        raw_email = r.get("email") or ""
+        safe_row = {k: v for k, v in r.items() if k != "link_verification_code"}
+        enriched.append(
+            {
+                **safe_row,
+                "masked_email": mask_email(raw_email) if raw_email else "",
+                "activation_email_status": meta.get("status") if meta else "NONE",
+                "activation_sent_at": meta.get("sent_at") if meta else None,
+                "activation_error": meta.get("last_error_message") if meta else None,
+            }
+        )
+    return enriched
 
 
 @hms_router.post("/patients", status_code=status.HTTP_201_CREATED)
@@ -337,22 +407,55 @@ def create_patient(
 ):
     if user.role not in (Role.administrator, Role.ward_coordinator, Role.clinician):
         raise HTTPException(status_code=403, detail="Only Administrator, Coordinator, or Clinician can register patients.")
-    uhid = payload.uhid.strip().upper()
-    row = store.insert_row(
-        "patients",
-        {
-            "hospital_id": user.hospital_id,
-            "synthetic_display_name": payload.display_name.strip(),
-            "synthetic_patient_code": uhid,
-            "uhid": uhid,
-            "date_of_birth": payload.date_of_birth,
-            "gender": payload.gender,
-            "phone": payload.phone,
-            "email": payload.email,
-            "blood_group": payload.blood_group,
-            "emergency_contact": payload.emergency_contact,
-        },
-    )
+    try:
+        email = normalize_email(payload.email)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    # Prevent duplicate patient email within the same hospital
+    existing_patients = store.list_rows("patients", user.hospital_id)
+    for ep in existing_patients:
+        if (ep.get("email") or "").strip().lower() == email:
+            raise HTTPException(
+                status_code=409,
+                detail="A patient with this email address is already registered in this hospital.",
+            )
+
+    # Atomically generate unique UHID on the backend (never trust client UHID)
+    uhid = allocate_atomic_uhid(store.sb, user.hospital_id)
+    row = None
+    for _attempt in range(3):
+        try:
+            row = store.insert_row(
+                "patients",
+                {
+                    "hospital_id": user.hospital_id,
+                    "synthetic_display_name": payload.display_name.strip(),
+                    "synthetic_patient_code": uhid,
+                    "uhid": uhid,
+                    "date_of_birth": payload.date_of_birth or None,
+                    "gender": payload.gender or None,
+                    "phone": payload.phone or None,
+                    "email": email,
+                    "blood_group": payload.blood_group or None,
+                    "emergency_contact": payload.emergency_contact or None,
+                    "link_verification_code": None,
+                },
+            )
+            break
+        except Exception as exc:
+            if _is_unique_violation(exc):
+                if "email" in str(exc).lower():
+                    raise HTTPException(
+                        status_code=409,
+                        detail="A patient with this email address is already registered in this hospital.",
+                    )
+                uhid = allocate_atomic_uhid(store.sb, user.hospital_id)
+                continue
+            raise
+    if not row:
+        raise HTTPException(status_code=409, detail="Could not allocate a unique UHID. Please retry.")
+
     store.emit_event_and_audit(
         hospital_id=user.hospital_id,
         actor_id=user.user_id,
@@ -362,7 +465,26 @@ def create_patient(
         entity_id=row["id"],
         summary=f"Registered patient {payload.display_name.strip()} ({uhid})",
     )
-    return row
+
+    hosp_name = _get_hospital_name(store, user.hospital_id)
+    activation_email = issue_and_send_patient_activation(
+        store,
+        hospital_id=user.hospital_id,
+        hospital_name=hosp_name,
+        patient=row,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+    )
+    safe_row = {k: v for k, v in row.items() if k != "link_verification_code"}
+    return {
+        **safe_row,
+        "masked_email": activation_email["masked_email"],
+        "activation_email_status": activation_email["status"],
+        "activation_sent_at": activation_email["sent_at"],
+        "activation_error": activation_email["error_message"],
+        "activation_email": activation_email,
+    }
 
 
 @hms_router.get("/patients/{patient_id}")
@@ -380,9 +502,10 @@ def get_patient_chart(
     can_vitals = user.role in (Role.administrator, Role.ward_coordinator, Role.nurse, Role.clinician, Role.patient)
     can_rx = user.role in (Role.administrator, Role.nurse, Role.clinician, Role.pharmacy, Role.patient)
     can_billing = user.role in (Role.administrator, Role.billing, Role.pharmacy, Role.patient)
+    safe_patient = {k: v for k, v in patient.items() if k != "link_verification_code"}
 
     return {
-        "patient": patient,
+        "patient": safe_patient,
         "admissions": store.list_rows("admissions", user.hospital_id, {"patient_id": patient_id}),
         "vitals": store.list_rows("vitals", user.hospital_id, {"patient_id": patient_id}, order_by="observed_at", desc=True) if can_vitals else [],
         "care_plans": store.list_rows("care_plans", user.hospital_id, {"patient_id": patient_id}) if can_vitals else [],
@@ -395,19 +518,51 @@ def get_patient_chart(
     }
 
 
+def _resend_patient_activation(patient_id: str, user: UserContext, store: HmsSupabaseStore) -> dict:
+    if user.role not in (Role.administrator, Role.ward_coordinator):
+        raise HTTPException(status_code=403, detail="Only Administrator or Ward Coordinator can resend patient activation emails.")
+    patient = store.get_row("patients", user.hospital_id, patient_id)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient not found.")
+    if patient.get("linked_user_id"):
+        raise HTTPException(status_code=409, detail="This patient portal account is already activated and linked.")
+    if not (patient.get("email") or "").strip():
+        raise HTTPException(status_code=400, detail="No email address is registered for this patient.")
+    recent = count_recent_patient_emails(store.sb, user.hospital_id, patient_id, window_minutes=60)
+    if recent >= RESEND_LIMIT_PER_HOUR:
+        raise HTTPException(
+            status_code=429,
+            detail="Resend limit reached (5 emails per hour for this patient). Please wait before retrying.",
+        )
+    hosp_name = _get_hospital_name(store, user.hospital_id)
+    return issue_and_send_patient_activation(
+        store,
+        hospital_id=user.hospital_id,
+        hospital_name=hosp_name,
+        patient=patient,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+    )
+
+
+@hms_router.post("/patients/{patient_id}/retry-email")
+def retry_patient_activation_email(
+    patient_id: str,
+    user: UserContext = Depends(get_current_user),
+    store: HmsSupabaseStore = Depends(get_hms_store),
+):
+    return _resend_patient_activation(patient_id, user, store)
+
+
 @hms_router.post("/patients/{patient_id}/generate-link-code")
 def generate_patient_link_code(
     patient_id: str,
     user: UserContext = Depends(get_current_user),
     store: HmsSupabaseStore = Depends(get_hms_store),
 ):
-    if user.role not in (Role.administrator, Role.ward_coordinator):
-        raise HTTPException(status_code=403, detail="Only Administrator or Ward Coordinator can issue patient portal link codes.")
-    code = secrets.token_hex(4).upper()
-    updated = store.update_row_raw("patients", user.hospital_id, patient_id, {"link_verification_code": code})
-    if not updated:
-        raise HTTPException(status_code=404, detail="Patient not found.")
-    return {"patient_id": patient_id, "uhid": updated.get("uhid"), "verification_code": code}
+    """Issues a fresh hashed code and sends it via Gmail — NEVER returns plaintext code."""
+    return _resend_patient_activation(patient_id, user, store)
 
 
 @hms_router.post("/patient-portal/link")
@@ -418,17 +573,97 @@ def link_patient_account(
 ):
     if identity.is_demo:
         raise HTTPException(status_code=403, detail="Patient linking is disabled in Judge Demo sessions.")
-    patient = store.find_patient_by_uhid(payload.uhid)
+    uhid_norm = payload.uhid.strip().upper()
+    code_input = payload.verification_code.strip().upper()
+    patient = store.find_patient_by_uhid(uhid_norm)
     if not patient:
         raise HTTPException(status_code=404, detail="Patient record not found for that UHID.")
-    expected_code = (patient.get("link_verification_code") or "").strip().upper()
-    if not expected_code or payload.verification_code.strip().upper() != expected_code:
+    if patient.get("linked_user_id"):
+        if patient["linked_user_id"] == identity.user_id:
+            return {
+                "linked": True,
+                "patient_id": patient["id"],
+                "hospital_id": patient["hospital_id"],
+                "uhid": patient.get("uhid") or uhid_norm,
+            }
+        raise HTTPException(status_code=409, detail="This patient record is already linked to another account.")
+
+    # Verify authenticated email matches the registered hospital patient email (if present)
+    patient_email = (patient.get("email") or "").strip().lower()
+    auth_email = (identity.email or "").strip().lower()
+    if patient_email and auth_email and patient_email != auth_email:
         raise HTTPException(
             status_code=403,
-            detail="Invalid verification code. Ask the hospital desk for your one-time patient linking code.",
+            detail="Please sign in with the exact email address registered with the hospital.",
         )
-    if patient.get("linked_user_id") and patient["linked_user_id"] != identity.user_id:
-        raise HTTPException(status_code=409, detail="This patient record is already linked to another account.")
+
+    # Prefer hashed challenges table
+    challenges: list[dict] = []
+    try:
+        res = (
+            store.sb.table("patient_verification_challenges")
+            .select("*")
+            .eq("hospital_id", patient["hospital_id"])
+            .eq("patient_id", patient["id"])
+            .order("created_at", desc=True)
+            .execute()
+        )
+        challenges = list(res.data or [])
+    except Exception:
+        challenges = []
+
+    if challenges:
+        # Prefer the most recent unrevoked challenge so rapid resends within the same second never hit a tie
+        active_candidates = [c for c in challenges if not c.get("revoked_at")]
+        challenge = active_candidates[0] if active_candidates else challenges[0]
+        if challenge.get("consumed_at"):
+            raise HTTPException(status_code=409, detail="This verification code has already been used.")
+        if challenge.get("revoked_at"):
+            raise HTTPException(status_code=403, detail="This verification code is no longer valid. Request a fresh email from reception.")
+        expires_raw = challenge.get("expires_at")
+        if expires_raw:
+            exp_dt = datetime.fromisoformat(str(expires_raw).replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if exp_dt <= datetime.now(timezone.utc):
+                raise HTTPException(
+                    status_code=410,
+                    detail="Verification code has expired. Please ask hospital reception to resend a fresh code.",
+                )
+        failed = int(challenge.get("failed_attempts") or 0)
+        max_att = int(challenge.get("max_attempts") or 5)
+        if failed >= max_att:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many incorrect verification attempts. Please ask hospital reception to send a new verification code.",
+            )
+        if not verify_verification_code(code_input, str(challenge["code_salt"]), str(challenge["code_hash"])):
+            new_failed = failed + 1
+            store.sb.table("patient_verification_challenges").update(
+                {"failed_attempts": new_failed, "last_attempt_at": utc_now_iso()}
+            ).eq("id", challenge["id"]).execute()
+            remaining = max(0, max_att - new_failed)
+            if remaining == 0:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many incorrect verification attempts. Please ask hospital reception to send a new verification code.",
+                )
+            raise HTTPException(
+                status_code=403,
+                detail=f"Invalid verification code. {remaining} attempt(s) remaining.",
+            )
+        store.sb.table("patient_verification_challenges").update(
+            {"consumed_at": utc_now_iso(), "last_attempt_at": utc_now_iso()}
+        ).eq("id", challenge["id"]).execute()
+    else:
+        # Legacy pre-migration fallback only when no hashed challenge rows exist
+        expected_code = (patient.get("link_verification_code") or "").strip().upper()
+        if not expected_code or code_input != expected_code:
+            raise HTTPException(
+                status_code=403,
+                detail="Invalid verification code. Check your activation email or ask the hospital desk to resend it.",
+            )
+
     updated = store.update_row_raw(
         "patients",
         patient["hospital_id"],
@@ -439,7 +674,336 @@ def link_patient_account(
             "link_verified_at": utc_now_iso(),
         },
     )
-    return {"linked": True, "patient_id": patient["id"], "hospital_id": patient["hospital_id"], "uhid": updated.get("uhid") if updated else payload.uhid}
+    store.emit_event_and_audit(
+        hospital_id=patient["hospital_id"],
+        actor_id=identity.user_id,
+        actor_name=patient.get("synthetic_display_name") or auth_email or "Patient",
+        actor_role=Role.patient.value,
+        event_type="PatientPortalActivated",
+        entity_id=patient["id"],
+        summary=f"Patient portal activated for UHID {uhid_norm}",
+    )
+    return {
+        "linked": True,
+        "patient_id": patient["id"],
+        "hospital_id": patient["hospital_id"],
+        "uhid": updated.get("uhid") if updated else uhid_norm,
+    }
+
+
+# ===================== DEPARTMENTS & DEPARTMENT ORDERS =====================
+@hms_router.get("/departments")
+def list_departments(
+    user: UserContext = Depends(get_current_user),
+    store: HmsSupabaseStore = Depends(get_hms_store),
+):
+    if user.role == Role.patient:
+        raise HTTPException(status_code=403, detail="Not permitted for patient accounts.")
+    dept_rows = store.list_rows("departments", user.hospital_id, order_by="name", desc=False)
+    mem_res = (
+        store.sb.table("memberships")
+        .select("user_id, display_name, email, role, department, status")
+        .eq("hospital_id", user.hospital_id)
+        .eq("status", "active")
+        .execute()
+    )
+    active_staff = [m for m in list(mem_res.data or []) if m.get("role") != "patient"]
+    result = []
+    for d in dept_rows:
+        dname = str(d["name"])
+        staff = [
+            {
+                "user_id": m["user_id"],
+                "display_name": m.get("display_name") or m.get("email") or "Staff",
+                "email": m.get("email") or "",
+                "role": m.get("role") or "",
+                "department": m.get("department") or dname,
+            }
+            for m in active_staff
+            if (m.get("department") or "").strip().lower() == dname.strip().lower()
+        ]
+        result.append(
+            {
+                "id": d["id"],
+                "name": dname,
+                "staff_count": len(staff),
+                "staff": staff,
+                "created_at": d.get("created_at"),
+            }
+        )
+    return result
+
+
+@hms_router.post("/departments", status_code=status.HTTP_201_CREATED)
+def create_department(
+    payload: CreateDepartmentRequest,
+    user: UserContext = Depends(get_current_user),
+    store: HmsSupabaseStore = Depends(get_hms_store),
+):
+    if user.role != Role.administrator:
+        raise HTTPException(status_code=403, detail="Only Administrators can create departments.")
+    clean_name = re.sub(r"\s+", " ", payload.name.strip())
+    existing = store.list_rows("departments", user.hospital_id)
+    for d in existing:
+        if str(d.get("name") or "").strip().lower() == clean_name.lower():
+            raise HTTPException(status_code=409, detail="This department already exists in your hospital.")
+    row = store.insert_row("departments", {"hospital_id": user.hospital_id, "name": clean_name})
+    store.emit_event_and_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="DepartmentCreated",
+        entity_id=row["id"],
+        summary=f"Created department '{clean_name}'",
+    )
+    return {**row, "staff_count": 0, "staff": []}
+
+
+@hms_router.get("/departments/staff")
+def list_department_staff(
+    department: Optional[str] = Query(default=None),
+    user: UserContext = Depends(get_current_user),
+    store: HmsSupabaseStore = Depends(get_hms_store),
+):
+    if user.role == Role.patient:
+        raise HTTPException(status_code=403, detail="Not permitted for patient accounts.")
+    mem_res = (
+        store.sb.table("memberships")
+        .select("user_id, display_name, email, role, department, status")
+        .eq("hospital_id", user.hospital_id)
+        .eq("status", "active")
+        .execute()
+    )
+    dept_norm = (department or "").strip().lower()
+    staff = []
+    for m in list(mem_res.data or []):
+        if m.get("role") == "patient":
+            continue
+        if dept_norm and (m.get("department") or "").strip().lower() != dept_norm:
+            continue
+        staff.append(
+            {
+                "user_id": m["user_id"],
+                "display_name": m.get("display_name") or m.get("email") or "Staff",
+                "email": m.get("email") or "",
+                "role": m.get("role") or "",
+                "department": m.get("department") or "",
+            }
+        )
+    return staff
+
+
+def _enrich_orders_with_patients(store: HmsSupabaseStore, hospital_id: str, orders: list[dict]) -> list[dict]:
+    if not orders:
+        return []
+    pat_map: dict[str, dict] = {}
+    if any(o.get("related_patient_id") for o in orders):
+        for p in store.list_rows("patients", hospital_id):
+            pat_map[str(p["id"])] = {
+                "name": p.get("synthetic_display_name"),
+                "uhid": p.get("uhid") or p.get("synthetic_patient_code"),
+            }
+    out = []
+    for o in orders:
+        pm = pat_map.get(str(o.get("related_patient_id") or ""))
+        out.append(
+            {
+                **o,
+                "related_patient_name": pm["name"] if pm else None,
+                "related_patient_uhid": pm["uhid"] if pm else None,
+            }
+        )
+    return out
+
+
+@hms_router.post("/department-orders", status_code=status.HTTP_201_CREATED)
+def create_department_order(
+    payload: CreateDepartmentOrderRequest,
+    user: UserContext = Depends(get_current_user),
+    store: HmsSupabaseStore = Depends(get_hms_store),
+):
+    if user.role not in (Role.administrator, Role.ward_coordinator, Role.clinician):
+        raise HTTPException(
+            status_code=403,
+            detail="Only Administrators, Ward Coordinators, or Clinicians can send department orders.",
+        )
+    dept_target = payload.recipient_department.strip()
+    depts = store.list_rows("departments", user.hospital_id)
+    matched_dept = next((d for d in depts if str(d.get("name") or "").strip().lower() == dept_target.lower()), None)
+    if not matched_dept:
+        raise HTTPException(status_code=400, detail="Selected target department does not exist in this hospital.")
+
+    mem_res = (
+        store.sb.table("memberships")
+        .select("user_id, display_name, email, role, department, status")
+        .eq("hospital_id", user.hospital_id)
+        .eq("user_id", payload.recipient_user_id)
+        .limit(1)
+        .execute()
+    )
+    if not mem_res.data:
+        raise HTTPException(status_code=404, detail="Selected recipient does not belong to this hospital.")
+    recipient = mem_res.data[0]
+    if recipient.get("status") != "active":
+        raise HTTPException(status_code=400, detail="Selected recipient account is not active.")
+    if recipient.get("role") == "patient":
+        raise HTTPException(status_code=400, detail="Department orders can only be sent to hospital staff.")
+    if (recipient.get("department") or "").strip().lower() != matched_dept["name"].strip().lower():
+        raise HTTPException(status_code=400, detail="Selected staff member does not belong to the chosen department.")
+
+    if payload.related_patient_id:
+        if not store.get_row("patients", user.hospital_id, payload.related_patient_id):
+            raise HTTPException(status_code=404, detail="Related patient not found in this hospital.")
+
+    order = store.insert_row(
+        "department_orders",
+        {
+            "hospital_id": user.hospital_id,
+            "sender_user_id": user.user_id,
+            "sender_name": user.name,
+            "sender_role": user.role.value,
+            "recipient_user_id": recipient["user_id"],
+            "recipient_name": recipient.get("display_name") or recipient.get("email") or "Staff",
+            "recipient_role": recipient.get("role") or "",
+            "recipient_department": matched_dept["name"],
+            "related_patient_id": payload.related_patient_id or None,
+            "related_admission_id": payload.related_admission_id or None,
+            "subject": payload.subject.strip(),
+            "message_body": payload.message_body.strip(),
+            "priority": payload.priority,
+            "status": "DELIVERED_TO_INBOX",
+            "due_at": payload.due_at or None,
+        },
+    )
+    try:
+        store.create_alert(
+            hospital_id=user.hospital_id,
+            target_roles=[str(recipient.get("role") or user.role.value)],
+            severity="warning" if payload.priority in ("high", "urgent") else "info",
+            alert_type="DepartmentOrderSent",
+            title=f"Order for {recipient.get('display_name') or 'Staff'}: {payload.subject.strip()}",
+            message=f"From {user.name} ({user.role.value}) to {matched_dept['name']}.",
+            patient_id=payload.related_patient_id or None,
+            entity_id=order["id"],
+        )
+    except Exception:
+        pass
+    store.emit_event_and_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="DepartmentOrderSent",
+        entity_id=order["id"],
+        summary=f"Sent order '{payload.subject.strip()}' to {recipient.get('display_name') or recipient.get('email')} ({matched_dept['name']})",
+    )
+    return _enrich_orders_with_patients(store, user.hospital_id, [order])[0]
+
+
+@hms_router.get("/department-orders/inbox")
+def get_department_orders_inbox(
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    user: UserContext = Depends(get_current_user),
+    store: HmsSupabaseStore = Depends(get_hms_store),
+):
+    if user.role == Role.patient:
+        raise HTTPException(status_code=403, detail="Patients cannot access staff messages.")
+    all_mine = store.list_rows(
+        "department_orders",
+        user.hospital_id,
+        {"recipient_user_id": user.user_id},
+    )
+    unread_count = sum(1 for o in all_mine if o.get("status") in ("SENT", "DELIVERED_TO_INBOX"))
+    filtered = (
+        [o for o in all_mine if o.get("status") == status_filter.upper()]
+        if status_filter
+        else all_mine
+    )
+    return {
+        "orders": _enrich_orders_with_patients(store, user.hospital_id, filtered),
+        "unread_count": unread_count,
+    }
+
+
+@hms_router.get("/department-orders/sent")
+def get_department_orders_sent(
+    scope: str = Query(default="mine", pattern="^(mine|all)$"),
+    user: UserContext = Depends(get_current_user),
+    store: HmsSupabaseStore = Depends(get_hms_store),
+):
+    if user.role == Role.patient:
+        raise HTTPException(status_code=403, detail="Patients cannot access staff messages.")
+    if scope == "all" and user.role == Role.administrator:
+        rows = store.list_rows("department_orders", user.hospital_id)
+    else:
+        rows = store.list_rows(
+            "department_orders",
+            user.hospital_id,
+            {"sender_user_id": user.user_id},
+        )
+    return _enrich_orders_with_patients(store, user.hospital_id, rows)
+
+
+@hms_router.patch("/department-orders/{order_id}/status")
+def update_department_order_status(
+    order_id: str,
+    payload: UpdateDepartmentOrderStatusRequest,
+    user: UserContext = Depends(get_current_user),
+    store: HmsSupabaseStore = Depends(get_hms_store),
+):
+    if user.role == Role.patient:
+        raise HTTPException(status_code=403, detail="Patients cannot update staff orders.")
+    order = store.get_row("department_orders", user.hospital_id, order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Department order not found.")
+    next_status = payload.status.upper()
+    if order.get("status") in ("COMPLETED", "CANCELLED"):
+        raise HTTPException(status_code=409, detail=f"Order is already {order.get('status')}.")
+
+    if next_status == "CANCELLED":
+        if order.get("sender_user_id") != user.user_id and user.role != Role.administrator:
+            raise HTTPException(status_code=403, detail="Only the sender or an Administrator can cancel this order.")
+    else:
+        if order.get("recipient_user_id") != user.user_id:
+            raise HTTPException(status_code=403, detail="Only the assigned recipient can update this order's progress.")
+
+    now_iso = utc_now_iso()
+    updates: dict = {"status": next_status}
+    if next_status in ("READ", "ACKNOWLEDGED", "IN_PROGRESS", "COMPLETED") and not order.get("read_at"):
+        updates["read_at"] = now_iso
+    if next_status in ("ACKNOWLEDGED", "IN_PROGRESS", "COMPLETED") and not order.get("acknowledged_at"):
+        updates["acknowledged_at"] = now_iso
+    if next_status == "COMPLETED":
+        updates["completed_at"] = now_iso
+
+    updated = store.update_row("department_orders", user.hospital_id, order_id, updates)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Department order not found.")
+    store.emit_event_and_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="DepartmentOrderStatusUpdated",
+        entity_id=order_id,
+        summary=f"Order '{order.get('subject')}' marked {next_status} by {user.name}",
+    )
+    if next_status in ("ACKNOWLEDGED", "COMPLETED"):
+        try:
+            store.create_alert(
+                hospital_id=user.hospital_id,
+                target_roles=[str(order.get("sender_role") or "administrator")],
+                severity="info",
+                alert_type="DepartmentOrderStatusUpdated",
+                title=f"Order {next_status.replace('_', ' ').title()}: {order.get('subject')}",
+                message=f"{user.name} ({order.get('recipient_department')}) marked this order {next_status}.",
+                patient_id=order.get("related_patient_id") or None,
+                entity_id=order_id,
+            )
+        except Exception:
+            pass
+    return _enrich_orders_with_patients(store, user.hospital_id, [updated])[0]
 
 
 # ===================== WARDS & BEDS =====================
@@ -474,15 +1038,113 @@ def list_beds(ward_id: Optional[str] = Query(default=None), user: UserContext = 
 @hms_router.post("/beds", status_code=status.HTTP_201_CREATED)
 def create_bed(payload: CreateBedRequest, user: UserContext = Depends(get_current_user), store: HmsSupabaseStore = Depends(get_hms_store)):
     require_hms_permission(user, "bed_admission_mgmt", "full")
-    return store.insert_row(
-        "beds",
-        {
-            "hospital_id": user.hospital_id,
-            "ward_id": payload.ward_id,
-            "bed_number": payload.bed_number.strip(),
-            "status": "AVAILABLE",
-        },
+    ward = store.get_row("wards", user.hospital_id, payload.ward_id)
+    if not ward:
+        raise HTTPException(status_code=404, detail="Selected ward not found in this hospital.")
+    norm_bed = _normalize_bed_number(payload.bed_number)
+    display_bed = re.sub(r"\s+", " ", payload.bed_number.strip())
+    existing_beds = store.list_rows("beds", user.hospital_id)
+    for b in existing_beds:
+        existing_norm = re.sub(r"\s+", " ", str(b.get("normalized_bed_number") or b.get("bed_number") or "").strip()).upper()
+        if existing_norm == norm_bed:
+            raise HTTPException(status_code=409, detail=DUPLICATE_BED_MESSAGE)
+    try:
+        row = store.insert_row(
+            "beds",
+            {
+                "hospital_id": user.hospital_id,
+                "ward_id": payload.ward_id,
+                "bed_number": display_bed,
+                "normalized_bed_number": norm_bed,
+                "status": "AVAILABLE",
+            },
+        )
+    except Exception as exc:
+        if _is_unique_violation(exc):
+            raise HTTPException(status_code=409, detail=DUPLICATE_BED_MESSAGE)
+        if "normalized_bed_number" in str(exc).lower():
+            try:
+                row = store.insert_row(
+                    "beds",
+                    {
+                        "hospital_id": user.hospital_id,
+                        "ward_id": payload.ward_id,
+                        "bed_number": display_bed,
+                        "status": "AVAILABLE",
+                    },
+                )
+            except Exception as inner_exc:
+                if _is_unique_violation(inner_exc):
+                    raise HTTPException(status_code=409, detail=DUPLICATE_BED_MESSAGE)
+                raise
+        else:
+            raise
+    store.emit_event_and_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="BedCreated",
+        entity_id=row["id"],
+        summary=f"Created bed '{display_bed}' in ward {ward.get('name')}",
     )
+    return row
+
+
+@hms_router.patch("/beds/{bed_id}")
+def update_bed(bed_id: str, payload: UpdateBedRequest, user: UserContext = Depends(get_current_user), store: HmsSupabaseStore = Depends(get_hms_store)):
+    require_hms_permission(user, "bed_admission_mgmt", "full")
+    bed = store.get_row("beds", user.hospital_id, bed_id)
+    if not bed:
+        raise HTTPException(status_code=404, detail="Bed not found.")
+    updates: dict = {}
+    if payload.ward_id is not None:
+        if not store.get_row("wards", user.hospital_id, payload.ward_id):
+            raise HTTPException(status_code=404, detail="Selected ward not found in this hospital.")
+        updates["ward_id"] = payload.ward_id
+    if payload.status is not None:
+        updates["status"] = payload.status
+    if payload.bed_number is not None:
+        norm_bed = _normalize_bed_number(payload.bed_number)
+        display_bed = re.sub(r"\s+", " ", payload.bed_number.strip())
+        existing_beds = store.list_rows("beds", user.hospital_id)
+        for b in existing_beds:
+            if str(b.get("id")) == str(bed_id):
+                continue
+            existing_norm = re.sub(r"\s+", " ", str(b.get("normalized_bed_number") or b.get("bed_number") or "").strip()).upper()
+            if existing_norm == norm_bed:
+                raise HTTPException(status_code=409, detail=DUPLICATE_BED_MESSAGE)
+        updates["bed_number"] = display_bed
+        updates["normalized_bed_number"] = norm_bed
+    if not updates:
+        return bed
+    try:
+        updated = store.update_row("beds", user.hospital_id, bed_id, updates)
+    except Exception as exc:
+        if _is_unique_violation(exc):
+            raise HTTPException(status_code=409, detail=DUPLICATE_BED_MESSAGE)
+        if "normalized_bed_number" in str(exc).lower():
+            updates.pop("normalized_bed_number", None)
+            try:
+                updated = store.update_row("beds", user.hospital_id, bed_id, updates)
+            except Exception as inner_exc:
+                if _is_unique_violation(inner_exc):
+                    raise HTTPException(status_code=409, detail=DUPLICATE_BED_MESSAGE)
+                raise
+        else:
+            raise
+    if not updated:
+        raise HTTPException(status_code=404, detail="Bed not found.")
+    store.emit_event_and_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="BedUpdated",
+        entity_id=bed_id,
+        summary=f"Updated bed '{updated.get('bed_number')}'",
+    )
+    return updated
 
 
 @hms_router.post("/beds/{bed_id}/mark-clean")

@@ -5,6 +5,7 @@ import Link from "next/link";
 import { apiFetch } from "@/lib/api/client";
 import { useRole } from "@/components/providers/role-provider";
 import { HmsBadge, HmsCard, HmsError, HmsKpiGrid, HmsPageHeader, HmsProfileView } from "@/components/hms/hms-ui";
+import { DepartmentMessagesView } from "@/components/hms/department-orders-panel";
 import type { HmsAdmission, HmsInvoice, HmsInvoiceItem, HmsPatient, HmsPayment } from "@/types/hms";
 
 interface BillingDash {
@@ -66,12 +67,13 @@ export function BillingView({ section, invoiceId }: { section: string; invoiceId
   }, [invoiceId]);
 
   useEffect(() => {
-    if (section === "profile") return;
+    if (section === "profile" || section === "messages") return;
     const t = setTimeout(() => void loadData(), 0);
     return () => clearTimeout(t);
   }, [section, loadData]);
 
   if (section === "profile") return <HmsProfileView portalLabel="Billing Portal" />;
+  if (section === "messages") return <DepartmentMessagesView portalLabel="Billing Portal" />;
 
   const handleSettle = async (inv: HmsInvoice) => {
     const remaining = Math.max(0, Number(inv.total_inr) - Number(inv.paid_inr));

@@ -9,9 +9,73 @@ from app.repositories.hms_store import get_hms_store, utc_now_iso
 client = TestClient(app)
 
 
+class _MemQuery:
+    def __init__(self, rows: list[dict]):
+        self._rows = rows
+        self._filters = []
+        self._order_col = None
+        self._order_desc = False
+        self._limit = None
+        self._mode = "select"
+        self._payload = None
+
+    def select(self, *_a, **_kw):
+        self._mode = "select"
+        return self
+
+    def insert(self, payload):
+        self._mode = "insert"
+        self._payload = payload
+        return self
+
+    def update(self, payload):
+        self._mode = "update"
+        self._payload = payload
+        return self
+
+    def eq(self, col, val):
+        self._filters.append((col, val))
+        return self
+
+    def order(self, col, desc=False):
+        self._order_col = col
+        self._order_desc = desc
+        return self
+
+    def limit(self, n):
+        self._limit = n
+        return self
+
+    def execute(self):
+        from types import SimpleNamespace
+        if self._mode == "insert":
+            rec = {"id": str(uuid.uuid4()), "created_at": utc_now_iso(), **self._payload}
+            self._rows.append(rec)
+            return SimpleNamespace(data=[dict(rec)])
+        matched = [r for r in self._rows if all(r.get(c) == v for c, v in self._filters)]
+        if self._mode == "update":
+            for r in matched:
+                r.update(self._payload)
+            return SimpleNamespace(data=[dict(r) for r in matched])
+        if self._order_col:
+            matched.sort(key=lambda r: str(r.get(self._order_col) or ""), reverse=self._order_desc)
+        if self._limit is not None:
+            matched = matched[: self._limit]
+        return SimpleNamespace(data=[dict(r) for r in matched])
+
+
+class _MemSb:
+    def __init__(self, tables: dict[str, list[dict]]):
+        self._tables = tables
+
+    def table(self, name: str):
+        return _MemQuery(self._tables.setdefault(name, []))
+
+
 class InMemoryHmsStore:
     def __init__(self):
         self.tables: dict[str, list[dict]] = {}
+        self.sb = _MemSb(self.tables)
 
     def _rows(self, table: str) -> list[dict]:
         return self.tables.setdefault(table, [])
@@ -146,7 +210,21 @@ def _user(role: Role, dept: DepartmentName, uid: str = None, hosp: str = "hosp-1
     )
 
 
-def test_full_seven_cross_role_workflows_and_rbac():
+def test_full_seven_cross_role_workflows_and_rbac(monkeypatch):
+    import re
+    sent_emails: list[dict] = []
+
+    def fake_send(_sb, *, hospital_id, recipient_email, subject, text_body, html_body=None, http_client=None):
+        sent_emails.append({"recipient": recipient_email, "text": text_body})
+        return {
+            "status": "SENT",
+            "sender_email": "ops@hospital.org",
+            "gmail_message_id": f"msg-{len(sent_emails)}",
+            "error_code": None,
+            "error_message": None,
+        }
+
+    monkeypatch.setattr("app.services.patient_activation_service.send_hospital_email", fake_send)
     store = InMemoryHmsStore()
     app.dependency_overrides[get_hms_store] = lambda: store
 
@@ -180,15 +258,21 @@ def test_full_seven_cross_role_workflows_and_rbac():
         doctor = client.post("/api/v1/hms/doctors", json={"full_name": "Dr. Meera Iyer", "specialty": "Internal Medicine"}).json()
         med = client.post("/api/v1/hms/medicines", json={"sku": "AMX500", "name": "Amoxicillin 500mg", "unit_price_inr": 50.0, "reorder_threshold": 10}).json()
         batch = client.post("/api/v1/hms/inventory/batches", json={"medicine_id": med["id"], "batch_number": "B-001", "quantity_available": 15, "expiry_date": "2027-12-31"}).json()
-        pat = client.post("/api/v1/hms/patients", json={"display_name": "Aarav Sharma", "uhid": "WR-UHID-001"}).json()
-        pat2 = client.post("/api/v1/hms/patients", json={"display_name": "Other Patient", "uhid": "WR-UHID-002"}).json()
+        pat = client.post("/api/v1/hms/patients", json={"display_name": "Aarav Sharma", "email": "aarav@gmail.com"}).json()
+        pat2 = client.post("/api/v1/hms/patients", json={"display_name": "Other Patient", "email": "other@gmail.com"}).json()
 
-        # TEST 3: Secure Patient Linking (raw UHID without code rejected -> 403)
+        # TEST 3: Secure Patient Linking (automated UHID + emailed 8-digit code, never returned in API)
         link_code_resp = client.post(f"/api/v1/hms/patients/{pat['id']}/generate-link-code").json()
+        assert "verification_code" not in link_code_resp
+        assert link_code_resp["status"] == "SENT"
+        m = re.search(r"One-Time Verification Code:\s*(\d{8})", sent_emails[-1]["text"])
+        assert m is not None
+        emailed_code = m.group(1)
+
         pat_identity = AuthIdentity(user_id="u-pat-1", email="aarav@gmail.com", name="Aarav", email_verified=True, onboarded=False)
         app.dependency_overrides[get_authenticated_identity] = lambda: pat_identity
-        assert client.post("/api/v1/hms/patient-portal/link", json={"uhid": "WR-UHID-001", "verification_code": "WRONG123"}).status_code == 403
-        r_link = client.post("/api/v1/hms/patient-portal/link", json={"uhid": "WR-UHID-001", "verification_code": link_code_resp["verification_code"]})
+        assert client.post("/api/v1/hms/patient-portal/link", json={"uhid": pat["uhid"], "verification_code": "WRONG123"}).status_code == 403
+        r_link = client.post("/api/v1/hms/patient-portal/link", json={"uhid": pat["uhid"], "verification_code": emailed_code})
         assert r_link.status_code == 200
         assert r_link.json()["linked"] is True
 

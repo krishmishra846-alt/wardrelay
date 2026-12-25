@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -20,6 +20,7 @@ import {
   HeartPulse,
   LayoutDashboard,
   LogOut,
+  Mail,
   Menu,
   Package,
   Pill,
@@ -35,6 +36,7 @@ import {
   X,
 } from "lucide-react";
 import { getPortalHome, ROLE_META, useRole } from "@/components/providers/role-provider";
+import { apiFetch } from "@/lib/api/client";
 import type { Role } from "@/types/wardrelay";
 
 interface NavItem {
@@ -63,6 +65,7 @@ const PORTAL_CONFIGS: Record<Role, PortalConfig> = {
     accentPill: "bg-[#E7F4F0] text-[#105F5B]",
     nav: [
       { label: "Dashboard", href: "/admin/dashboard", icon: LayoutDashboard },
+      { label: "Messages", href: "/admin/messages", icon: Mail },
       { label: "Patients", href: "/admin/patients", icon: Users },
       { label: "Appointments", href: "/admin/appointments", icon: Calendar },
       { label: "Admissions", href: "/admin/admissions", icon: ClipboardList },
@@ -91,6 +94,7 @@ const PORTAL_CONFIGS: Record<Role, PortalConfig> = {
     accentPill: "bg-cyan-50 text-cyan-900",
     nav: [
       { label: "Dashboard", href: "/ward-coordinator/dashboard", icon: LayoutDashboard },
+      { label: "Messages", href: "/ward-coordinator/messages", icon: Mail },
       { label: "Patients", href: "/ward-coordinator/patients", icon: Users },
       { label: "Admissions", href: "/ward-coordinator/admissions", icon: ClipboardList },
       { label: "Beds", href: "/ward-coordinator/beds", icon: BedDouble },
@@ -113,6 +117,7 @@ const PORTAL_CONFIGS: Record<Role, PortalConfig> = {
     accentPill: "bg-emerald-50 text-emerald-800",
     nav: [
       { label: "Dashboard", href: "/nurse/dashboard", icon: LayoutDashboard },
+      { label: "Messages", href: "/nurse/messages", icon: Mail },
       { label: "My Work", href: "/nurse/my-work", icon: CheckSquare },
       { label: "Ward Board", href: "/nurse/ward-board", icon: BedDouble },
       { label: "Patients", href: "/nurse/patients", icon: Users },
@@ -135,6 +140,7 @@ const PORTAL_CONFIGS: Record<Role, PortalConfig> = {
     accentPill: "bg-indigo-50 text-indigo-800",
     nav: [
       { label: "Dashboard", href: "/clinician/dashboard", icon: LayoutDashboard },
+      { label: "Messages", href: "/clinician/messages", icon: Mail },
       { label: "OPD Queue", href: "/clinician/opd-queue", icon: Calendar },
       { label: "Patients", href: "/clinician/patients", icon: Users },
       { label: "Encounters", href: "/clinician/encounters", icon: Stethoscope },
@@ -158,6 +164,7 @@ const PORTAL_CONFIGS: Record<Role, PortalConfig> = {
     accentPill: "bg-teal-50 text-teal-800",
     nav: [
       { label: "Dashboard", href: "/pharmacy/dashboard", icon: LayoutDashboard },
+      { label: "Messages", href: "/pharmacy/messages", icon: Mail },
       { label: "Fulfillment", href: "/pharmacy/fulfillment", icon: ClipboardCheck },
       { label: "Prescriptions", href: "/pharmacy/prescriptions", icon: Pill },
       { label: "Inventory", href: "/pharmacy/inventory", icon: Package },
@@ -179,6 +186,7 @@ const PORTAL_CONFIGS: Record<Role, PortalConfig> = {
     accentPill: "bg-slate-100 text-slate-800",
     nav: [
       { label: "Dashboard", href: "/billing/dashboard", icon: LayoutDashboard },
+      { label: "Messages", href: "/billing/messages", icon: Mail },
       { label: "Patients", href: "/billing/patients", icon: Users },
       { label: "Admissions", href: "/billing/admissions", icon: BedDouble },
       { label: "Invoices", href: "/billing/invoices", icon: Receipt },
@@ -226,14 +234,36 @@ export function PortalShell({
 }) {
   const pathname = usePathname();
   const router = useRouter();
-  const { user, authLoading, signOut } = useRole();
+  const { user, isDemoSession, authLoading, signOut } = useRole();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [unreadMessages, setUnreadMessages] = useState(0);
 
   const cfg = PORTAL_CONFIGS[expectedRole];
   const isAuthPage =
     pathname === cfg.loginPath ||
     pathname === "/patient/signup" ||
-    pathname === "/patient/forgot-password";
+    pathname === "/patient/forgot-password" ||
+    pathname === "/patient/activate" ||
+    pathname === "/admin/setup";
+
+  useEffect(() => {
+    if (!user || expectedRole === "patient" || isAuthPage) return;
+    let active = true;
+    const fetchUnread = () => {
+      apiFetch<{ unread_count: number }>("/api/v1/hms/department-orders/inbox")
+        .then((res) => {
+          if (active) setUnreadMessages(res.unread_count || 0);
+        })
+        .catch(() => {});
+    };
+    const t = setTimeout(fetchUnread, 0);
+    window.addEventListener("wardrelay:orders-updated", fetchUnread);
+    return () => {
+      active = false;
+      clearTimeout(t);
+      window.removeEventListener("wardrelay:orders-updated", fetchUnread);
+    };
+  }, [user, expectedRole, isAuthPage, pathname]);
 
   if (isAuthPage) {
     return <>{children}</>;
@@ -333,7 +363,12 @@ export function PortalShell({
               }`}
             >
               <Icon className="h-4 w-4 shrink-0" />
-              <span className="truncate">{item.label}</span>
+              <span className="truncate flex-1">{item.label}</span>
+              {item.label === "Messages" && unreadMessages > 0 && (
+                <span className="rounded-full bg-[#147D78] text-white px-1.5 py-0.5 text-[10px] font-bold leading-none">
+                  {unreadMessages}
+                </span>
+              )}
             </Link>
           );
         })}
@@ -401,9 +436,11 @@ export function PortalShell({
             <span className={`hidden sm:inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${cfg.accentPill}`}>
               {cfg.title}
             </span>
-            <span className="text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-full px-2.5 py-0.5 truncate">
-              DEMO DATA — NOT FOR CLINICAL USE
-            </span>
+            {isDemoSession && (
+              <span className="text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-full px-2.5 py-0.5 truncate">
+                INTERACTIVE JUDGE DEMO — SYNTHETIC DATA
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-2 text-xs">

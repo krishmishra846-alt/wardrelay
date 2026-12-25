@@ -5,6 +5,8 @@ import Link from "next/link";
 import { apiFetch } from "@/lib/api/client";
 import { useRole } from "@/components/providers/role-provider";
 import { HmsBadge, HmsCard, HmsError, HmsKpiGrid, HmsPageHeader, HmsProfileView } from "@/components/hms/hms-ui";
+import { DepartmentMessagesView } from "@/components/hms/department-orders-panel";
+import { PatientRegistrationPanel } from "@/components/hms/patient-registration-panel";
 import type { HmsAdmission, HmsAlert, HmsBed, HmsPatient, HmsWard } from "@/types/hms";
 
 interface CoordDash {
@@ -64,13 +66,17 @@ export function CoordinatorView({ section }: { section: string }) {
   }, []);
 
   useEffect(() => {
-    if (section === "profile") return;
+    if (section === "profile" || section === "messages") return;
     const t = setTimeout(() => void loadData(), 0);
     return () => clearTimeout(t);
   }, [section, loadData]);
 
   if (section === "profile") {
     return <HmsProfileView portalLabel="Ward Coordinator Portal" />;
+  }
+
+  if (section === "messages") {
+    return <DepartmentMessagesView portalLabel="Ward Coordinator Portal" />;
   }
 
   const handleAdmit = async (e: React.FormEvent) => {
@@ -232,16 +238,7 @@ export function CoordinatorView({ section }: { section: string }) {
       )}
 
       {section === "patients" && (
-        <HmsCard title={`Registered Patients (${patients.length})`}>
-          <div className="divide-y divide-[#E3ECE9]">
-            {patients.map((p) => (
-              <div key={p.id} className="p-4 flex justify-between text-sm">
-                <span className="font-medium text-[#192F36]">{p.synthetic_display_name}</span>
-                <span className="font-mono text-xs text-[#718389]">{p.uhid || p.synthetic_patient_code}</span>
-              </div>
-            ))}
-          </div>
-        </HmsCard>
+        <PatientRegistrationPanel patients={patients} onChanged={() => void loadData()} />
       )}
 
       {section === "notifications" && (

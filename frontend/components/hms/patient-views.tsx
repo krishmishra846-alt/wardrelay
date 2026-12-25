@@ -121,18 +121,18 @@ export function PatientView({ section }: { section: string }) {
             </div>
             <div>
               <h1 className="text-lg font-semibold text-[#192F36]">Link Your Hospital Record</h1>
-              <p className="text-xs text-[#718389]">One-time verification protects your medical privacy.</p>
+              <p className="text-xs text-[#718389]">Check your email from the hospital for your UHID and 8-digit one-time verification code.</p>
             </div>
           </div>
           <HmsError message={error} />
           <form onSubmit={handleLinkRecord} className="space-y-4">
             <div>
               <label className="block text-xs font-medium text-[#192F36] mb-1">UHID</label>
-              <input required value={uhid} onChange={(e) => setUhid(e.target.value)} placeholder="e.g. WR-UHID-1001" className="w-full rounded-xl border border-[#E3ECE9] px-3.5 py-2.5 text-sm" />
+              <input required value={uhid} onChange={(e) => setUhid(e.target.value)} placeholder="e.g. WR-UHID-0001" className="w-full rounded-xl border border-[#E3ECE9] px-3.5 py-2.5 text-sm font-mono uppercase" />
             </div>
             <div>
-              <label className="block text-xs font-medium text-[#192F36] mb-1">One-Time Verification Code</label>
-              <input required value={verifCode} onChange={(e) => setVerifCode(e.target.value)} placeholder="Issued by hospital desk" className="w-full rounded-xl border border-[#E3ECE9] px-3.5 py-2.5 text-sm font-mono" />
+              <label className="block text-xs font-medium text-[#192F36] mb-1">8-Digit One-Time Verification Code</label>
+              <input required value={verifCode} onChange={(e) => setVerifCode(e.target.value)} placeholder="Enter 8-digit code from email" className="w-full rounded-xl border border-[#E3ECE9] px-3.5 py-2.5 text-sm font-mono tracking-widest" />
             </div>
             <button type="submit" disabled={linking} className="w-full min-h-[44px] rounded-xl bg-[#147D78] hover:bg-[#105F5B] text-white text-sm font-semibold disabled:opacity-60">
               {linking ? "Verifying..." : "Verify & Link Record"}

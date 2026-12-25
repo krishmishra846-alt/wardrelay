@@ -86,7 +86,7 @@ export default function OnboardingPage() {
       });
       await refreshSession();
       toast("Hospital workspace created!", "success");
-      router.push("/app/dashboard");
+      router.push("/admin/dashboard");
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Onboarding failed.");
     } finally {

@@ -274,7 +274,7 @@ def test_complete_wipe_clears_all_app_data_auth_and_storage_while_preserving_boo
     _enable_dev_wipe(monkeypatch)
     prev = build_factory_reset_preview(sb, "u-boot", mode=MODE_COMPLETE_WIPE)
     assert prev["allowed_for_reset"] is True
-    assert prev["application_tables_count"] == 41
+    assert prev["application_tables_count"] == 44
     assert prev["records_to_delete"]["storage_objects"] == 2
     assert prev["records_to_delete"]["auth_users"] == 2
 
@@ -309,8 +309,8 @@ def test_complete_wipe_clears_all_app_data_auth_and_storage_while_preserving_boo
     assert len(sb.data["maintenance_reset_reports"]) == 1
     assert sb.data["maintenance_reset_reports"][0]["final_status"] == "completed"
 
-    # All 8 SQL migrations intact
-    assert get_migration_audit()["total_migrations"] == 8
+    # All 9 SQL migrations intact
+    assert get_migration_audit()["total_migrations"] == 9
 
 
 def test_complete_wipe_reports_partial_failure_on_storage_error(monkeypatch):

@@ -71,7 +71,14 @@ function getGreeting(): string {
 
 export default function DashboardPage() {
   const router = useRouter();
-  const { user, role, setCopilotOpen } = useRole();
+  const { user, role, isDemoSession, setCopilotOpen } = useRole();
+
+  useEffect(() => {
+    if (role === "administrator" && !isDemoSession && user) {
+      router.replace("/admin/dashboard");
+    }
+  }, [role, isDemoSession, user, router]);
+
   const [range, setRange] = useState<"today" | "7d" | "30d">("today");
   const [data, setData] = useState<DashboardSummary | null>(null);
   const [loading, setLoading] = useState(true);

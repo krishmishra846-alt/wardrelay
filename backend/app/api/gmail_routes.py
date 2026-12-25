@@ -80,7 +80,7 @@ def gmail_status(user: UserContext = Depends(get_current_user)):
 
 @gmail_router.get("/connect")
 def gmail_connect(
-    return_to: str = Query(default="/app/settings"),
+    return_to: str = Query(default="/admin/settings"),
     user: UserContext = Depends(get_current_user),
 ):
     require_admin(user, "connect Gmail integration")

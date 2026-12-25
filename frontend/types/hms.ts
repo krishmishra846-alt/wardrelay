@@ -8,10 +8,14 @@ export interface HmsPatient {
   gender?: string | null;
   phone?: string | null;
   email?: string | null;
+  masked_email?: string | null;
   blood_group?: string | null;
   emergency_contact?: string | null;
   linked_user_id?: string | null;
   link_verified_at?: string | null;
+  activation_email_status?: "SENT" | "FAILED" | "NOT_CONFIGURED" | "REAUTH_REQUIRED" | "PENDING" | "NONE";
+  activation_sent_at?: string | null;
+  activation_error?: string | null;
   created_at?: string;
 }
 
@@ -29,9 +33,61 @@ export interface HmsBed {
   id: string;
   ward_id: string;
   bed_number: string;
+  normalized_bed_number?: string;
   status: "AVAILABLE" | "OCCUPIED" | "PENDING_CLEANING" | "MAINTENANCE";
   current_patient_id?: string | null;
   current_admission_id?: string | null;
+}
+
+export interface HmsDepartmentStaff {
+  user_id: string;
+  display_name: string;
+  email: string;
+  role: string;
+  department: string;
+}
+
+export interface HmsDepartment {
+  id: string;
+  name: string;
+  staff_count: number;
+  staff: HmsDepartmentStaff[];
+  created_at?: string;
+}
+
+export type HmsDepartmentOrderStatus =
+  | "SENT"
+  | "DELIVERED_TO_INBOX"
+  | "READ"
+  | "ACKNOWLEDGED"
+  | "IN_PROGRESS"
+  | "COMPLETED"
+  | "CANCELLED";
+
+export interface HmsDepartmentOrder {
+  id: string;
+  hospital_id: string;
+  sender_user_id: string;
+  sender_name: string;
+  sender_role: string;
+  recipient_user_id: string;
+  recipient_name: string;
+  recipient_role: string;
+  recipient_department: string;
+  related_patient_id?: string | null;
+  related_patient_name?: string | null;
+  related_patient_uhid?: string | null;
+  related_admission_id?: string | null;
+  subject: string;
+  message_body: string;
+  priority: "low" | "normal" | "high" | "urgent";
+  status: HmsDepartmentOrderStatus;
+  due_at?: string | null;
+  read_at?: string | null;
+  acknowledged_at?: string | null;
+  completed_at?: string | null;
+  created_at: string;
+  updated_at?: string;
 }
 
 export interface HmsDoctor {

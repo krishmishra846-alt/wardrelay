@@ -220,17 +220,39 @@ class SupabaseStore:
             raise ValueError("User already belongs to an active hospital workspace.")
 
         hosp_id = str(uuid.uuid4())
-        self.sb.table("hospitals").insert(
-            {
-                "id": hosp_id,
-                "name": payload.hospital_name.strip(),
-                "slug": _slugify(payload.hospital_name),
-                "organization_type": payload.organization_type,
-                "location": payload.location.strip(),
-                "contact_email": payload.contact_email.strip(),
-                "timezone": payload.timezone,
-            }
-        ).execute()
+        slug_base = _slugify(payload.hospital_name)
+        try:
+            self.sb.table("hospitals").insert(
+                {
+                    "id": hosp_id,
+                    "name": payload.hospital_name.strip(),
+                    "slug": slug_base,
+                    "organization_type": payload.organization_type,
+                    "location": payload.location.strip(),
+                    "contact_email": payload.contact_email.strip(),
+                    "timezone": payload.timezone,
+                    "owner_user_id": identity.user_id,
+                }
+            ).execute()
+        except Exception as exc:
+            err_text = str(exc).lower()
+            if "owner_user_id" in err_text:
+                # Backward-compatible insert if migration 009 is not yet applied
+                self.sb.table("hospitals").insert(
+                    {
+                        "id": hosp_id,
+                        "name": payload.hospital_name.strip(),
+                        "slug": slug_base,
+                        "organization_type": payload.organization_type,
+                        "location": payload.location.strip(),
+                        "contact_email": payload.contact_email.strip(),
+                        "timezone": payload.timezone,
+                    }
+                ).execute()
+            elif "duplicate" in err_text or "23505" in err_text:
+                raise ValueError("A hospital workspace with this name already exists. Please sign in or request an invitation from your Administrator.")
+            else:
+                raise
 
         for dept in ("Documents", "Nursing", "Pharmacy", "Billing", "Coordination", "Clinician"):
             self.sb.table("departments").insert({"hospital_id": hosp_id, "name": dept}).execute()

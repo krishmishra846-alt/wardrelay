@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { apiFetch } from "@/lib/api/client";
 import { useRole } from "@/components/providers/role-provider";
 import { HmsBadge, HmsCard, HmsError, HmsKpiGrid, HmsPageHeader, HmsProfileView } from "@/components/hms/hms-ui";
+import { DepartmentMessagesView } from "@/components/hms/department-orders-panel";
 import type { HmsAlert, HmsBatch, HmsMedicine, HmsMovement, HmsPrescription } from "@/types/hms";
 
 interface PharmacyDash {
@@ -66,12 +67,13 @@ export function PharmacyView({ section }: { section: string; prescriptionId?: st
   }, []);
 
   useEffect(() => {
-    if (section === "profile") return;
+    if (section === "profile" || section === "messages") return;
     const t = setTimeout(() => void loadData(), 0);
     return () => clearTimeout(t);
   }, [section, loadData]);
 
   if (section === "profile") return <HmsProfileView portalLabel="Pharmacy Portal" />;
+  if (section === "messages") return <DepartmentMessagesView portalLabel="Pharmacy Portal" />;
 
   const handleAddMedicine = async (e: React.FormEvent) => {
     e.preventDefault();
