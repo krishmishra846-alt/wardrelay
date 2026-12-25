@@ -315,6 +315,15 @@ class SupabaseStore:
             expires_at=expires_at,
             accepted_at=r.get("accepted_at"),
             revoked_at=r.get("revoked_at"),
+            assigned_ward_id=r.get("assigned_ward_id"),
+            full_name=r.get("full_name") or "",
+            employee_code=r.get("employee_code"),
+            invitation_notes=r.get("invitation_notes"),
+            existing_account=bool(r.get("existing_account", False)),
+            delivery_status=r.get("delivery_status") or ("accepted" if status_val == "accepted" else "revoked" if status_val == "revoked" else "expired" if status_val == "expired" else "ready_for_manual_send"),
+            manually_sent_at=r.get("manually_sent_at"),
+            email_subject=r.get("last_email_subject"),
+            email_generated_by=r.get("email_generated_by"),
         )
 
     def _find_invitation_by_token(self, raw_token: str) -> Optional[dict]:
@@ -369,6 +378,12 @@ class SupabaseStore:
         email: str,
         role: Role,
         department: DepartmentName,
+        full_name: str = "",
+        assigned_ward_id: Optional[str] = None,
+        employee_code: Optional[str] = None,
+        invitation_notes: Optional[str] = None,
+        provisioned_user_id: Optional[str] = None,
+        existing_account: bool = False,
     ) -> InvitationItem:
         normalized_email = email.strip().lower()
         existing_member = (
@@ -412,23 +427,227 @@ class SupabaseStore:
             "token": token_hash,
             "status": "pending",
         }
+        extended_payload = {
+            **insert_payload,
+            "token_hash": token_hash,
+            "expires_at": expires_at,
+            "assigned_ward_id": assigned_ward_id,
+            "full_name": full_name.strip(),
+            "employee_code": employee_code,
+            "invitation_notes": invitation_notes,
+            "provisioned_user_id": provisioned_user_id,
+            "existing_account": existing_account,
+            "delivery_status": "ready_for_manual_send",
+        }
         try:
-            res = (
-                self.sb.table("invitations")
-                .insert(
-                    {
-                        **insert_payload,
-                        "token_hash": token_hash,
-                        "expires_at": expires_at,
-                    }
-                )
-                .execute()
-            )
+            res = self.sb.table("invitations").insert(extended_payload).execute()
         except Exception:
-            res = self.sb.table("invitations").insert(insert_payload).execute()
+            try:
+                res = self.sb.table("invitations").insert({**insert_payload, "token_hash": token_hash, "expires_at": expires_at}).execute()
+            except Exception:
+                res = self.sb.table("invitations").insert(insert_payload).execute()
 
         r = res.data[0]
         return self._invitation_to_model(r, raw_token=raw_token)
+
+    def get_invitation_row(self, hospital_id: str, invitation_id: str) -> Optional[dict]:
+        res = (
+            self.sb.table("invitations")
+            .select("*")
+            .eq("id", invitation_id)
+            .eq("hospital_id", hospital_id)
+            .limit(1)
+            .execute()
+        )
+        return res.data[0] if res.data else None
+
+    def save_invitation_email_template(
+        self,
+        hospital_id: str,
+        invitation_id: str,
+        subject: str,
+        body_template: str,
+        generated_by: str,
+    ) -> None:
+        # Store ONLY placeholder template — NEVER plaintext password!
+        try:
+            self.sb.table("invitations").update(
+                {
+                    "last_email_subject": subject,
+                    "last_email_template": body_template,
+                    "email_generated_by": generated_by,
+                }
+            ).eq("id", invitation_id).eq("hospital_id", hospital_id).execute()
+        except Exception:
+            pass
+
+    def mark_invitation_manually_sent(
+        self,
+        hospital_id: str,
+        invitation_id: str,
+        actor_id: str,
+    ) -> InvitationItem:
+        row = self.get_invitation_row(hospital_id, invitation_id)
+        if not row:
+            raise ValueError("Invitation not found.")
+        if row["status"] in ("accepted", "revoked"):
+            raise ValueError(f"Cannot mark a {row['status']} invitation as sent.")
+        now_iso = utc_now_iso()
+        try:
+            upd = (
+                self.sb.table("invitations")
+                .update(
+                    {
+                        "delivery_status": "manually_marked_sent",
+                        "manually_sent_at": now_iso,
+                        "manually_sent_by": actor_id,
+                    }
+                )
+                .eq("id", invitation_id)
+                .eq("hospital_id", hospital_id)
+                .execute()
+            )
+            return self._invitation_to_model(upd.data[0])
+        except Exception:
+            return self._invitation_to_model(row)
+
+    def upsert_pending_membership(
+        self,
+        *,
+        hospital_id: str,
+        user_id: str,
+        display_name: str,
+        email: str,
+        role: Role,
+        department: DepartmentName,
+        assigned_ward_id: Optional[str] = None,
+        employee_code: Optional[str] = None,
+        must_change_password: bool = True,
+    ) -> None:
+        existing = (
+            self.sb.table("memberships")
+            .select("id")
+            .eq("hospital_id", hospital_id)
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+        )
+        if existing.data:
+            return
+        base_payload = {
+            "hospital_id": hospital_id,
+            "user_id": user_id,
+            "display_name": display_name,
+            "email": email.strip().lower(),
+            "role": role.value,
+            "department": department.value,
+            "status": "pending_activation",
+        }
+        try:
+            self.sb.table("memberships").insert(
+                {
+                    **base_payload,
+                    "assigned_ward_id": assigned_ward_id,
+                    "staff_employee_code": employee_code,
+                    "must_change_password": must_change_password,
+                }
+            ).execute()
+        except Exception:
+            self.sb.table("memberships").insert({**base_payload, "status": "active"}).execute()
+
+    def activate_provisioned_invitation(self, raw_token: str) -> dict:
+        inv = self._find_invitation_by_token(raw_token.strip())
+        if not inv:
+            raise ValueError("Invitation not found or link is invalid.")
+        model = self._invitation_to_model(inv)
+        if model.status == "revoked":
+            raise ValueError("This invitation has been revoked.")
+        if model.status == "expired":
+            raise ValueError("This invitation has expired. Ask your administrator for a fresh invitation.")
+        if model.status == "accepted":
+            raise ValueError("This invitation has already been activated.")
+
+        user_id = inv.get("provisioned_user_id")
+        if not user_id:
+            raise ValueError("This invitation requires signing in with an existing account.")
+
+        from app.services.staff_provisioning import confirm_invited_user_email
+
+        confirm_invited_user_email(self.sb, str(user_id))
+
+        existing_mem = (
+            self.sb.table("memberships")
+            .select("id")
+            .eq("hospital_id", inv["hospital_id"])
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+        )
+        if existing_mem.data:
+            self.sb.table("memberships").update({"status": "active"}).eq("id", existing_mem.data[0]["id"]).execute()
+        else:
+            try:
+                self.sb.table("memberships").insert(
+                    {
+                        "hospital_id": inv["hospital_id"],
+                        "user_id": user_id,
+                        "display_name": inv.get("full_name") or inv["email"].split("@")[0].title(),
+                        "email": inv["email"],
+                        "role": inv["role"],
+                        "department": inv["department"],
+                        "status": "active",
+                        "must_change_password": not bool(inv.get("existing_account", False)),
+                    }
+                ).execute()
+            except Exception:
+                self.sb.table("memberships").insert(
+                    {
+                        "hospital_id": inv["hospital_id"],
+                        "user_id": user_id,
+                        "display_name": inv.get("full_name") or inv["email"].split("@")[0].title(),
+                        "email": inv["email"],
+                        "role": inv["role"],
+                        "department": inv["department"],
+                        "status": "active",
+                    }
+                ).execute()
+
+        now_iso = utc_now_iso()
+        try:
+            self.sb.table("invitations").update(
+                {
+                    "status": "accepted",
+                    "delivery_status": "accepted",
+                    "accepted_at": now_iso,
+                    "accepted_user_id": user_id,
+                }
+            ).eq("id", inv["id"]).execute()
+        except Exception:
+            self.sb.table("invitations").update({"status": "accepted"}).eq("id", inv["id"]).execute()
+
+        self.add_audit(
+            hospital_id=inv["hospital_id"],
+            actor_id=str(user_id),
+            actor_name=inv.get("full_name") or inv["email"],
+            actor_role=inv["role"],
+            event_type="invitation_activated",
+            summary=f"Activated invited staff account {inv['email']} as {inv['role']} ({inv['department']})",
+        )
+        return {
+            "status": "activated",
+            "email": inv["email"],
+            "role": inv["role"],
+            "department": inv["department"],
+            "must_change_password": not bool(inv.get("existing_account", False)),
+        }
+
+    def clear_must_change_password(self, hospital_id: str, user_id: str) -> None:
+        try:
+            self.sb.table("memberships").update({"must_change_password": False}).eq(
+                "hospital_id", hospital_id
+            ).eq("user_id", user_id).execute()
+        except Exception:
+            pass
 
     def resend_invitation(self, hospital_id: str, invitation_id: str) -> InvitationItem:
         res = (
@@ -500,11 +719,14 @@ class SupabaseStore:
             "status": model.status,
             "hospital_id": model.hospital_id,
             "hospital_name": hospital_name,
+            "full_name": model.full_name,
             "email": model.email,
             "role": model.role.value,
             "department": model.department.value,
             "invited_by_name": model.invited_by_name,
             "expires_at": model.expires_at,
+            "existing_account": model.existing_account,
+            "is_provisioned": bool(row.get("provisioned_user_id")) and not model.existing_account,
             "error": error,
         }
 
@@ -631,6 +853,8 @@ class SupabaseStore:
                 department=DepartmentName(r["department"]),
                 designation=r.get("designation") or "",
                 status=r.get("status") or "active",
+                can_invite_operational_staff=bool(r.get("can_invite_operational_staff", False)),
+                assigned_ward_id=r.get("assigned_ward_id"),
                 created_at=r.get("created_at"),
             )
             for r in (res.data or [])

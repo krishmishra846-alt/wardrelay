@@ -17,6 +17,12 @@ class Settings(BaseSettings):
     gemini_model: str = ""
     cors_origins: str = "http://localhost:3000,https://wardrelay.vercel.app"
     max_upload_mb: int = 10
+    frontend_base_url: str = "https://wardrelay.vercel.app"
+    payment_gateway_configured: bool = False
+    # Server-side safety guards for Development/Test Factory Reset (fail-closed)
+    app_env: str = "production"
+    allow_dev_factory_reset: bool = False
+    allowed_dev_supabase_ref: str = ""
 
     @property
     def cors_origin_list(self) -> List[str]:
@@ -29,6 +35,14 @@ class Settings(BaseSettings):
     @property
     def supabase_configured(self) -> bool:
         return bool(self.supabase_url.strip() and self.supabase_service_role_key.strip())
+
+    @property
+    def supabase_project_ref(self) -> str:
+        url = self.supabase_url.strip()
+        if "://" in url:
+            host = url.split("://", 1)[1].split("/", 1)[0]
+            return host.split(".", 1)[0]
+        return ""
 
 
 @lru_cache

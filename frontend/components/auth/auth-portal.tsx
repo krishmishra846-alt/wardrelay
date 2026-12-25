@@ -224,22 +224,6 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
     }
   };
 
-  const handleGoogleAuth = async () => {
-    setErrorMsg(null);
-    const supabase = getSupabaseBrowserClient();
-    if (!supabase) {
-      setErrorMsg("Authentication service is not configured.");
-      return;
-    }
-    const { error } = await supabase.auth.signInWithOAuth({
-      provider: "google",
-      options: {
-        redirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(nextTarget)}`,
-      },
-    });
-    if (error) setErrorMsg(error.message);
-  };
-
   const isSignup = mode === "signup";
 
   return (
@@ -498,17 +482,12 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
                   </button>
                 </form>
 
-                <button
-                  type="button"
-                  onClick={handleGoogleAuth}
-                  disabled={!supabaseReady}
-                  className="mt-2 w-full min-h-[40px] rounded-xl border border-[#E3ECE9] bg-white hover:bg-[#F0F8F5] px-4 text-xs font-semibold text-[#192F36] flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
-                >
-                  <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-[#E7F4F0] text-[11px] font-bold text-[#147D78]">
-                    G
-                  </span>
-                  <span>Continue with Google</span>
-                </button>
+                <div className="mt-2.5 rounded-xl border border-[#E3ECE9] bg-[#F4F7F6] px-3 py-2 text-[11px] text-[#718389] text-center">
+                  Are you a patient?{" "}
+                  <Link href="/patient/signup" className="font-semibold text-[#147D78] hover:underline">
+                    Continue with Google in Patient Portal →
+                  </Link>
+                </div>
 
                 <p className="mt-3 text-center text-xs text-[#718389]">
                   Already have an account?{" "}
@@ -616,17 +595,12 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
                 </button>
               </form>
 
-              <button
-                type="button"
-                onClick={handleGoogleAuth}
-                disabled={!supabaseReady}
-                className="mt-3 w-full min-h-[42px] rounded-xl border border-[#E3ECE9] bg-white hover:bg-[#F0F8F5] px-4 text-xs font-semibold text-[#192F36] flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
-              >
-                <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-[#E7F4F0] text-[11px] font-bold text-[#147D78]">
-                  G
-                </span>
-                <span>Sign in with Google</span>
-              </button>
+              <div className="mt-3 rounded-xl border border-[#E3ECE9] bg-[#F4F7F6] px-3.5 py-2.5 text-[11px] text-[#718389] text-center">
+                Google OAuth is reserved for patients.{" "}
+                <Link href="/patient/login" className="font-semibold text-[#147D78] hover:underline">
+                  Open Patient Portal →
+                </Link>
+              </div>
 
               <p className="mt-4 text-center text-xs text-[#718389]">
                 Don&apos;t have an account?{" "}
@@ -720,6 +694,28 @@ export function AuthPortal({ initialMode }: AuthPortalProps) {
         </div>
         </>
         )}
+      </div>
+
+      {/* Role Portal Directory */}
+      <div className="w-full max-w-[960px] mt-4 flex flex-wrap items-center justify-center gap-2 text-xs">
+        <span className="text-[#718389] mr-1">Role portals:</span>
+        {[
+          { label: "Admin", href: "/admin/login" },
+          { label: "Ward Coordinator", href: "/ward-coordinator/login" },
+          { label: "Nurse", href: "/nurse/login" },
+          { label: "Clinician", href: "/clinician/login" },
+          { label: "Pharmacy", href: "/pharmacy/login" },
+          { label: "Billing", href: "/billing/login" },
+          { label: "Patient (Google)", href: "/patient/login" },
+        ].map((p) => (
+          <Link
+            key={p.href}
+            href={p.href}
+            className="rounded-lg border border-[#E3ECE9] bg-white px-2.5 py-1 font-medium text-[#192F36] hover:border-[#147D78] hover:text-[#105F5B] transition-colors"
+          >
+            {p.label}
+          </Link>
+        ))}
       </div>
     </div>
   );

@@ -1,6 +1,20 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { createServerClient } from "@supabase/ssr";
 
+const PORTAL_PREFIXES: { prefix: string; loginPath: string; publicPaths: string[] }[] = [
+  { prefix: "/admin", loginPath: "/admin/login", publicPaths: ["/admin/login"] },
+  { prefix: "/ward-coordinator", loginPath: "/ward-coordinator/login", publicPaths: ["/ward-coordinator/login"] },
+  { prefix: "/nurse", loginPath: "/nurse/login", publicPaths: ["/nurse/login"] },
+  { prefix: "/clinician", loginPath: "/clinician/login", publicPaths: ["/clinician/login"] },
+  { prefix: "/pharmacy", loginPath: "/pharmacy/login", publicPaths: ["/pharmacy/login"] },
+  { prefix: "/billing", loginPath: "/billing/login", publicPaths: ["/billing/login"] },
+  {
+    prefix: "/patient",
+    loginPath: "/patient/login",
+    publicPaths: ["/patient/login", "/patient/signup", "/patient/forgot-password"],
+  },
+];
+
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
@@ -9,6 +23,13 @@ export async function middleware(request: NextRequest) {
   const hasDemoCookie =
     Boolean(request.cookies.get("wardrelay_demo_session")?.value) ||
     Boolean(request.cookies.get("wardrelay_demo_active")?.value);
+
+  // Skip protection for portal login/signup/forgot-password pages
+  for (const portal of PORTAL_PREFIXES) {
+    if (portal.publicPaths.includes(pathname)) {
+      return NextResponse.next();
+    }
+  }
 
   if (!supabaseUrl || !supabaseKey) {
     return NextResponse.next();
@@ -48,9 +69,27 @@ export async function middleware(request: NextRequest) {
     return NextResponse.redirect(loginUrl);
   }
 
+  for (const portal of PORTAL_PREFIXES) {
+    if (pathname.startsWith(portal.prefix) && !user) {
+      const loginUrl = new URL(portal.loginPath, request.url);
+      loginUrl.searchParams.set("next", pathname);
+      return NextResponse.redirect(loginUrl);
+    }
+  }
+
   return response;
 }
 
 export const config = {
-  matcher: ["/app/:path*", "/onboarding"],
+  matcher: [
+    "/app/:path*",
+    "/onboarding",
+    "/admin/:path*",
+    "/ward-coordinator/:path*",
+    "/nurse/:path*",
+    "/clinician/:path*",
+    "/pharmacy/:path*",
+    "/billing/:path*",
+    "/patient/:path*",
+  ],
 };

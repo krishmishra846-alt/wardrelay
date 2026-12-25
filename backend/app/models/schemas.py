@@ -10,6 +10,7 @@ class Role(str, Enum):
     pharmacy = "pharmacy"
     billing = "billing"
     clinician = "clinician"
+    patient = "patient"
 
 
 class DepartmentName(str, Enum):
@@ -19,6 +20,7 @@ class DepartmentName(str, Enum):
     billing = "Billing"
     coordination = "Coordination"
     clinician = "Clinician"
+    patient = "Patient"
 
 
 class CaseStatus(str, Enum):
@@ -248,6 +250,8 @@ class TeamMember(BaseModel):
     department: DepartmentName
     designation: str = ""
     status: str = "active"
+    can_invite_operational_staff: bool = False
+    assigned_ward_id: Optional[str] = None
     created_at: Optional[str] = None
 
 
@@ -274,6 +278,21 @@ class InvitationItem(BaseModel):
     expires_at: Optional[str] = None
     accepted_at: Optional[str] = None
     revoked_at: Optional[str] = None
+    assigned_ward_id: Optional[str] = None
+    full_name: str = ""
+    employee_code: Optional[str] = None
+    invitation_notes: Optional[str] = None
+    existing_account: bool = False
+    delivery_status: str = "ready_for_manual_send"
+    manually_sent_at: Optional[str] = None
+    portal_url: Optional[str] = None
+    activation_url: Optional[str] = None
+    email_subject: Optional[str] = None
+    email_body: Optional[str] = None
+    email_generated_by: Optional[str] = None
+    email_ai_error: Optional[str] = None
+    # One-time ephemeral display only on creation / credential rotation; NEVER stored in DB or returned in list/get.
+    temporary_password: Optional[str] = None
 
 
 class AuthIdentity(BaseModel):
@@ -290,6 +309,10 @@ class AuthIdentity(BaseModel):
     role: Optional[Role] = None
     department: Optional[DepartmentName] = None
     designation: str = ""
+    can_invite_operational_staff: bool = False
+    assigned_ward_id: Optional[str] = None
+    linked_patient_id: Optional[str] = None
+    must_change_password: bool = False
 
 
 class UserContext(BaseModel):
@@ -301,6 +324,10 @@ class UserContext(BaseModel):
     hospital_id: str
     hospital_name: str
     designation: str = ""
+    can_invite_operational_staff: bool = False
+    assigned_ward_id: Optional[str] = None
+    linked_patient_id: Optional[str] = None
+    must_change_password: bool = False
     is_demo: bool = False
     demo_session_id: Optional[str] = None
 
@@ -330,9 +357,28 @@ class HospitalProfileUpdateRequest(BaseModel):
 
 
 class CreateInvitationRequest(BaseModel):
-    email: str = Field(min_length=3, max_length=160)
+    full_name: str = Field(default="Staff Member", min_length=2, max_length=120)
+    email: str = Field(min_length=3, max_length=160, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     role: Role
     department: DepartmentName
+    assigned_ward_id: Optional[str] = None
+    employee_code: Optional[str] = Field(default=None, max_length=60)
+    invitation_notes: Optional[str] = Field(default=None, max_length=500)
+
+
+class PrepareInvitationEmailRequest(BaseModel):
+    invitation_notes: Optional[str] = Field(default=None, max_length=500)
+
+
+class ChangeInitialPasswordRequest(BaseModel):
+    new_password: str = Field(min_length=8, max_length=128)
+    confirm_password: str = Field(min_length=8, max_length=128)
+
+
+class FactoryResetExecuteRequest(BaseModel):
+    confirmation_phrase: str
+    confirm_acknowledged: bool = False
+    include_test_auth_users: bool = False
 
 
 class CreateCaseRequest(BaseModel):
@@ -404,6 +450,8 @@ class UpdateMemberRoleRequest(BaseModel):
     role: Optional[Role] = None
     department: Optional[DepartmentName] = None
     status: Optional[str] = Field(default=None, pattern="^(active|disabled)$")
+    can_invite_operational_staff: Optional[bool] = None
+    assigned_ward_id: Optional[str] = None
 
 
 class AIAssistRequest(BaseModel):

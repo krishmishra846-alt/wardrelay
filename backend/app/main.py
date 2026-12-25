@@ -7,6 +7,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.routes import router as api_router
+from app.api.hms_routes import hms_router
+from app.api.maintenance_routes import maintenance_router
 from app.core.config import get_settings
 
 logger = logging.getLogger("wardrelay.api")
@@ -149,3 +151,5 @@ def health_check():
 
 
 app.include_router(api_router, prefix="/api/v1")
+app.include_router(hms_router, prefix="/api/v1/hms", tags=["HMS Multi-Role"])
+app.include_router(maintenance_router, prefix="/api/v1/admin/maintenance", tags=["Admin Maintenance"])

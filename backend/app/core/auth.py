@@ -126,7 +126,47 @@ def get_authenticated_identity(
                     role=Role(m["role"]),
                     department=DepartmentName(m["department"]),
                     designation=m.get("designation") or "",
+                    can_invite_operational_staff=bool(m.get("can_invite_operational_staff", False)),
+                    assigned_ward_id=m.get("assigned_ward_id"),
+                    must_change_password=bool(m.get("must_change_password", False)),
                 )
+
+        # Check if this authenticated Google user is linked to a Patient Portal record
+        try:
+            pat_res = (
+                sb.table("patients")
+                .select("id, hospital_id, synthetic_display_name")
+                .eq("linked_user_id", sb_user.id)
+                .limit(1)
+                .execute()
+            )
+            if pat_res.data:
+                p = pat_res.data[0]
+                hosp_res = (
+                    sb.table("hospitals")
+                    .select("id, name, is_demo")
+                    .eq("id", p["hospital_id"])
+                    .eq("is_demo", False)
+                    .limit(1)
+                    .execute()
+                )
+                if hosp_res.data:
+                    return AuthIdentity(
+                        user_id=sb_user.id,
+                        email=email,
+                        name=p.get("synthetic_display_name") or display_name,
+                        email_verified=True,
+                        onboarded=True,
+                        is_demo=False,
+                        hospital_id=p["hospital_id"],
+                        hospital_name=hosp_res.data[0]["name"],
+                        role=Role.patient,
+                        department=DepartmentName.patient,
+                        designation="Patient Portal",
+                        linked_patient_id=p["id"],
+                    )
+        except Exception:
+            pass
 
         return AuthIdentity(
             user_id=sb_user.id,
@@ -206,6 +246,11 @@ def get_current_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Hospital workspace onboarding or invitation acceptance is required.",
         )
+    if identity.must_change_password and not identity.is_demo:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="MUST_CHANGE_PASSWORD: You must change your temporary password on first login before accessing hospital workflows.",
+        )
     return UserContext(
         user_id=identity.user_id,
         name=identity.name,
@@ -215,6 +260,10 @@ def get_current_user(
         hospital_id=identity.hospital_id,
         hospital_name=identity.hospital_name or "Hospital Workspace",
         designation=identity.designation,
+        can_invite_operational_staff=identity.can_invite_operational_staff,
+        assigned_ward_id=identity.assigned_ward_id,
+        linked_patient_id=identity.linked_patient_id,
+        must_change_password=identity.must_change_password,
         is_demo=identity.is_demo,
         demo_session_id=identity.demo_session_id,
     )

@@ -4,7 +4,8 @@ export type Role =
   | "nurse"
   | "pharmacy"
   | "billing"
-  | "clinician";
+  | "clinician"
+  | "patient";
 
 export type DepartmentName =
   | "Documents"
@@ -12,7 +13,8 @@ export type DepartmentName =
   | "Pharmacy"
   | "Billing"
   | "Coordination"
-  | "Clinician";
+  | "Clinician"
+  | "Patient";
 
 export type CaseStatus =
   | "pending"
@@ -40,6 +42,10 @@ export interface UserContext {
   hospital_id: string;
   hospital_name: string;
   designation?: string;
+  can_invite_operational_staff?: boolean;
+  assigned_ward_id?: string | null;
+  linked_patient_id?: string | null;
+  must_change_password?: boolean;
 }
 
 export interface DischargeCase {
@@ -203,6 +209,8 @@ export interface TeamMember {
   department: DepartmentName;
   designation?: string;
   status: "active" | "disabled";
+  can_invite_operational_staff?: boolean;
+  assigned_ward_id?: string | null;
   created_at?: string;
 }
 
@@ -229,4 +237,18 @@ export interface InvitationItem {
   expires_at?: string | null;
   accepted_at?: string | null;
   revoked_at?: string | null;
+  assigned_ward_id?: string | null;
+  full_name?: string;
+  employee_code?: string | null;
+  invitation_notes?: string | null;
+  existing_account?: boolean;
+  delivery_status?: "prepared" | "ready_for_manual_send" | "manually_marked_sent" | "accepted" | "expired" | "revoked";
+  manually_sent_at?: string | null;
+  portal_url?: string | null;
+  activation_url?: string | null;
+  email_subject?: string | null;
+  email_body?: string | null;
+  email_generated_by?: string | null;
+  email_ai_error?: string | null;
+  temporary_password?: string | null;
 }

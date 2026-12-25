@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import { API_BASE, apiFetch, clearDemoToken } from "@/lib/api/client";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
-import { ROLE_META, useRole } from "@/components/providers/role-provider";
+import { getPortalHome, ROLE_META, useRole } from "@/components/providers/role-provider";
 import { ConfirmModal } from "@/components/ui/primitives";
 import type { Role } from "@/types/wardrelay";
 
@@ -30,6 +30,9 @@ interface InspectInvitationResponse {
   department?: string;
   invited_by_name?: string;
   expires_at?: string | null;
+  full_name?: string;
+  existing_account?: boolean;
+  is_provisioned?: boolean;
   error?: string | null;
 }
 
@@ -118,7 +121,7 @@ function InviteAcceptContent() {
         }.`,
         "success"
       );
-      router.replace(getLandingForRole(res.role));
+      router.replace(getPortalHome(res.role));
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Could not accept invitation.");
     } finally {
@@ -137,6 +140,29 @@ function InviteAcceptContent() {
     const invitedEmail = inspectData?.email ? encodeURIComponent(inspectData.email) : "";
     const nextUrl = encodeURIComponent(`/invite/accept?token=${token}`);
     router.replace(`/login?email=${invitedEmail}&next=${nextUrl}&switch=1`);
+  };
+
+  const handleActivateProvisioned = async () => {
+    setAccepting(true);
+    setActionError(null);
+    try {
+      const res = await apiFetch<{ email: string; role: Role; must_change_password: boolean }>(
+        `/api/v1/invitations/${encodeURIComponent(token)}/activate-email`,
+        { method: "POST" }
+      );
+      toast("Email verified and account activated. Sign in with your temporary password.", "success");
+      const portalLogin =
+        res.role === "administrator"
+          ? "/admin/login"
+          : res.role === "ward_coordinator"
+          ? "/ward-coordinator/login"
+          : `/${res.role}/login`;
+      router.replace(`${portalLogin}?email=${encodeURIComponent(res.email)}`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Could not activate invitation.");
+    } finally {
+      setAccepting(false);
+    }
   };
 
   const invitedEmail = inspectData?.email || "";
@@ -258,7 +284,24 @@ function InviteAcceptContent() {
             )}
 
             {/* Case B: No authenticated session */}
-            {!sessionEmail && (
+            {!sessionEmail && inspectData.is_provisioned && (
+              <div className="space-y-3">
+                <p className="text-xs text-[#718389]">
+                  Your staff account for <strong className="text-[#192F36]">{invitedEmail}</strong> has been provisioned. Click below to verify your email address and activate your workspace membership.
+                </p>
+                <button
+                  type="button"
+                  disabled={accepting}
+                  onClick={() => void handleActivateProvisioned()}
+                  className="w-full inline-flex min-h-[46px] items-center justify-center gap-2 rounded-xl bg-[#147D78] px-5 py-3 text-sm font-semibold text-white hover:bg-[#105F5B] disabled:opacity-60"
+                >
+                  <CheckCircle2 className="h-4 w-4" />
+                  <span>{accepting ? "Activating..." : "Verify Email & Activate Account"}</span>
+                </button>
+              </div>
+            )}
+
+            {!sessionEmail && !inspectData.is_provisioned && (
               <div className="space-y-3">
                 <p className="text-xs text-[#718389]">
                   Sign in or create an account using <strong className="text-[#192F36]">{invitedEmail}</strong>{" "}

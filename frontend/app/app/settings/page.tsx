@@ -12,6 +12,7 @@ import {
   StatusChip,
 } from "@/components/ui/primitives";
 import { apiFetch } from "@/lib/api/client";
+import { ManualInvitationComposer } from "@/components/invitations/manual-invitation-composer";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 import type {
   ChecklistRule,
@@ -38,9 +39,14 @@ export default function SettingsPage() {
   const [confirmDeactivate, setConfirmDeactivate] = useState<ChecklistRule | null>(null);
 
   // Invite form
+  const [inviteFullName, setInviteFullName] = useState("");
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<Role>("nurse");
   const [inviteDept, setInviteDept] = useState<DepartmentName>("Nursing");
+  const [inviteEmpCode, setInviteEmpCode] = useState("");
+  const [inviteNotes, setInviteNotes] = useState("");
+  const [inviteSubmitting, setInviteSubmitting] = useState(false);
+  const [composerInvite, setComposerInvite] = useState<InvitationItem | null>(null);
   const [inviteTokens, setInviteTokens] = useState<Record<string, string>>({});
   const [selectedInvite, setSelectedInvite] = useState<InvitationItem | null>(null);
 
@@ -168,27 +174,37 @@ export default function SettingsPage() {
 
   const handleInvite = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!inviteEmail.includes("@")) {
-      toast("Enter a valid email address.", "error");
+    if (!inviteFullName.trim() || !inviteEmail.includes("@")) {
+      toast("Enter the staff member's full name and a valid work email address.", "error");
       return;
     }
+    setInviteSubmitting(true);
     try {
-      const created = await apiFetch<InvitationItem>("/api/v1/settings/invitations", {
+      const created = await apiFetch<InvitationItem>("/api/v1/invitations", {
         method: "POST",
         body: JSON.stringify({
+          full_name: inviteFullName.trim(),
           email: inviteEmail.trim(),
           role: inviteRole,
           department: inviteDept,
+          employee_code: inviteEmpCode.trim() || null,
+          invitation_notes: inviteNotes.trim() || null,
         }),
       });
       if (created.token) {
         setInviteTokens((prev) => ({ ...prev, [created.id]: created.token }));
       }
-      toast(`Invitation created for ${inviteEmail.trim()}. Use Copy link to share.`, "success");
+      setComposerInvite(created);
+      toast(`Invitation prepared for ${inviteEmail.trim()}. Copy and send manually.`, "success");
+      setInviteFullName("");
       setInviteEmail("");
+      setInviteEmpCode("");
+      setInviteNotes("");
       load();
     } catch (err) {
-      toast(err instanceof Error ? err.message : "Could not send invitation", "error");
+      toast(err instanceof Error ? err.message : "Could not prepare invitation", "error");
+    } finally {
+      setInviteSubmitting(false);
     }
   };
 
@@ -447,6 +463,16 @@ export default function SettingsPage() {
           </Card>
         </div>
       ) : activeTab === "team" ? (
+        composerInvite ? (
+          <ManualInvitationComposer
+            invitation={composerInvite}
+            onBack={() => {
+              setComposerInvite(null);
+              load();
+            }}
+            onUpdated={(next) => setComposerInvite(next)}
+          />
+        ) : (
         <div className="space-y-5">
           {isDemoSession && (
             <Card className="p-4 border-amber-200 bg-amber-50/70 text-xs text-amber-900">
@@ -457,14 +483,30 @@ export default function SettingsPage() {
           )}
           {canManageTeam && (
             <Card className="p-5">
-              <h2 className="text-sm font-semibold text-[#192F36] mb-3 flex items-center gap-2">
+              <h2 className="text-sm font-semibold text-[#192F36] mb-1 flex items-center gap-2">
                 <UserPlus className="h-4 w-4 text-[#147D78]" />
-                <span>Invite team member</span>
+                <span>Create staff invitation (Manual Email Composer)</span>
               </h2>
-              <form onSubmit={handleInvite} className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+              <p className="text-xs text-[#718389] mb-3.5">
+                Provisions a real Supabase Auth account with a one-time temporary password and drafts a
+                professional email via Gemini for you to copy and send manually from your Gmail account.
+              </p>
+              <form onSubmit={handleInvite} className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                <div>
+                  <label className="block text-xs font-medium text-[#192F36] mb-1">Full name</label>
+                  <input
+                    required
+                    type="text"
+                    value={inviteFullName}
+                    onChange={(e) => setInviteFullName(e.target.value)}
+                    placeholder="Riya Sharma"
+                    className="w-full rounded-xl border border-[#E3ECE9] px-3 py-2 text-sm"
+                  />
+                </div>
                 <div>
                   <label className="block text-xs font-medium text-[#192F36] mb-1">Work email</label>
                   <input
+                    required
                     type="email"
                     value={inviteEmail}
                     onChange={(e) => setInviteEmail(e.target.value)}
@@ -473,17 +515,17 @@ export default function SettingsPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-[#192F36] mb-1">Role</label>
+                  <label className="block text-xs font-medium text-[#192F36] mb-1">Staff role</label>
                   <select
                     value={inviteRole}
                     onChange={(e) => setInviteRole(e.target.value as Role)}
                     className="w-full rounded-xl border border-[#E3ECE9] bg-white px-3 py-2 text-sm"
                   >
-                    {(Object.keys(ROLE_META) as Role[]).map((r) => (
-                      <option key={r} value={r}>
-                        {ROLE_META[r].label}
-                      </option>
-                    ))}
+                    <option value="ward_coordinator">Ward Coordinator</option>
+                    <option value="nurse">Nurse</option>
+                    <option value="clinician">Clinician</option>
+                    <option value="pharmacy">Pharmacy</option>
+                    <option value="billing">Billing</option>
                   </select>
                 </div>
                 <div>
@@ -500,11 +542,32 @@ export default function SettingsPage() {
                     <option value="Clinician">Clinician</option>
                   </select>
                 </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#192F36] mb-1">Employee code (optional)</label>
+                  <input
+                    type="text"
+                    value={inviteEmpCode}
+                    onChange={(e) => setInviteEmpCode(e.target.value)}
+                    placeholder="EMP-102"
+                    className="w-full rounded-xl border border-[#E3ECE9] px-3 py-2 text-sm"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-[#192F36] mb-1">Invitation notes (optional)</label>
+                  <input
+                    type="text"
+                    value={inviteNotes}
+                    onChange={(e) => setInviteNotes(e.target.value)}
+                    placeholder="Welcome context for the drafted email"
+                    className="w-full rounded-xl border border-[#E3ECE9] px-3 py-2 text-sm"
+                  />
+                </div>
                 <button
                   type="submit"
-                  className="min-h-[40px] rounded-xl bg-[#147D78] hover:bg-[#105F5B] px-4 text-sm font-semibold text-white"
+                  disabled={inviteSubmitting}
+                  className="min-h-[40px] rounded-xl bg-[#147D78] hover:bg-[#105F5B] px-4 text-sm font-semibold text-white disabled:opacity-60 sm:col-span-3 sm:justify-self-start"
                 >
-                  Send invitation
+                  {inviteSubmitting ? "Provisioning & Drafting..." : "Create Staff Invitation"}
                 </button>
               </form>
             </Card>
@@ -657,6 +720,7 @@ export default function SettingsPage() {
             </Card>
           )}
         </div>
+        )
       ) : activeTab === "hospital" && hospital ? (
         <Card className="p-6 max-w-2xl">
           <form onSubmit={handleSaveHospital} className="space-y-4">

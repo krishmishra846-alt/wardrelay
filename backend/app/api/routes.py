@@ -72,6 +72,15 @@ from app.services.demo_seeder import (
     clear_demo_business_data,
     seed_demo_workspace,
 )
+from app.core.hms_permissions import require_can_invite_role
+from app.models.schemas import ChangeInitialPasswordRequest, PrepareInvitationEmailRequest
+from app.services.invitation_composer import compose_invitation_email, get_activation_url, get_portal_login_url, substitute_placeholders
+from app.services.staff_provisioning import (
+    provision_staff_auth_account,
+    rotate_staff_temp_password,
+    update_staff_password,
+    validate_new_password,
+)
 from app.services.pdf_parser import compute_sha256, extract_pdf_pages, validate_magic_bytes
 
 router = APIRouter()
@@ -1821,6 +1830,10 @@ def update_member_role(
         if target.user_id == user.user_id and payload.status == "disabled":
             raise HTTPException(status_code=400, detail="Administrators cannot disable their own active membership.")
         updates["status"] = payload.status
+    if payload.can_invite_operational_staff is not None:
+        updates["can_invite_operational_staff"] = payload.can_invite_operational_staff
+    if payload.assigned_ward_id is not None:
+        updates["assigned_ward_id"] = payload.assigned_ward_id or None
 
     updated = store.update_member(user.hospital_id, member_id, updates)
     store.add_audit(
@@ -1839,26 +1852,224 @@ def list_invitations(
     user: UserContext = Depends(get_current_user),
     store: SupabaseStore = Depends(get_supabase_store),
 ):
-    require_admin(user, "view invitations")
+    if not (user.role == Role.administrator or (user.role == Role.ward_coordinator and user.can_invite_operational_staff)):
+        require_admin(user, "view invitations")
     return store.list_hospital_invitations(user.hospital_id)
 
 
+def _resolve_ward_name(store: SupabaseStore, hospital_id: str, ward_id: Optional[str]) -> Optional[str]:
+    if getattr(store, "sb", None) is None:
+        return None
+    try:
+        res = store.sb.table("wards").select("name").eq("hospital_id", hospital_id).eq("id", ward_id).limit(1).execute()
+        return res.data[0]["name"] if res.data else None
+    except Exception:
+        return None
+
+
+def _build_manual_invitation(
+    payload: CreateInvitationRequest,
+    user: UserContext,
+    store: SupabaseStore,
+) -> InvitationItem:
+    require_can_invite_role(user, payload.role)
+    ward_name = _resolve_ward_name(store, user.hospital_id, payload.assigned_ward_id)
+    if payload.assigned_ward_id and getattr(store, "sb", None) is not None and ward_name is None:
+        raise HTTPException(status_code=400, detail="Assigned ward was not found in this hospital workspace.")
+
+    provisioned_user_id: Optional[str] = None
+    temp_password: Optional[str] = None
+    existing_account = False
+
+    if getattr(store, "sb", None) is not None:
+        provisioned_user_id, temp_password, existing_account = provision_staff_auth_account(
+            store.sb,
+            email=payload.email,
+            full_name=payload.full_name,
+        )
+
+    try:
+        try:
+            inv = store.create_invitation(
+                hospital_id=user.hospital_id,
+                invited_by=user.user_id,
+                invited_by_name=user.name,
+                email=payload.email,
+                role=payload.role,
+                department=payload.department,
+                full_name=payload.full_name,
+                assigned_ward_id=payload.assigned_ward_id,
+                employee_code=payload.employee_code,
+                invitation_notes=payload.invitation_notes,
+                provisioned_user_id=provisioned_user_id,
+                existing_account=existing_account,
+            )
+        except TypeError:
+            # Backward compatibility for unit test stubs implementing the older signature
+            inv = store.create_invitation(
+                hospital_id=user.hospital_id,
+                invited_by=user.user_id,
+                invited_by_name=user.name,
+                email=payload.email,
+                role=payload.role,
+                department=payload.department,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+    if provisioned_user_id and hasattr(store, "upsert_pending_membership") and not existing_account:
+        store.upsert_pending_membership(
+            hospital_id=user.hospital_id,
+            user_id=provisioned_user_id,
+            display_name=payload.full_name.strip(),
+            email=inv.email,
+            role=inv.role,
+            department=inv.department,
+            assigned_ward_id=payload.assigned_ward_id,
+            employee_code=payload.employee_code,
+            must_change_password=True,
+        )
+
+    composed = compose_invitation_email(
+        full_name=payload.full_name.strip() or inv.email,
+        login_id=inv.email,
+        hospital_name=user.hospital_name,
+        role_value=inv.role.value,
+        department=inv.department.value,
+        ward_name=ward_name,
+        inviter_name=user.name,
+        expires_at=inv.expires_at,
+        raw_token=inv.token,
+        temporary_password=temp_password,
+        is_new_account=not existing_account,
+        invitation_notes=payload.invitation_notes,
+    )
+
+    if hasattr(store, "save_invitation_email_template"):
+        store.save_invitation_email_template(
+            user.hospital_id,
+            inv.id,
+            subject=composed["subject"],
+            body_template=composed["body_template"],
+            generated_by=composed["generated_by"],
+        )
+
+    inv.full_name = payload.full_name.strip()
+    inv.employee_code = payload.employee_code
+    inv.invitation_notes = payload.invitation_notes
+    inv.assigned_ward_id = payload.assigned_ward_id
+    inv.existing_account = existing_account
+    inv.delivery_status = "ready_for_manual_send"
+    inv.portal_url = composed["portal_url"]
+    inv.activation_url = composed["activation_url"]
+    inv.email_subject = composed["subject"]
+    inv.email_body = composed["email_body"]
+    inv.email_generated_by = composed["generated_by"]
+    inv.email_ai_error = composed["ai_error"]
+    # One-time ephemeral return only; NEVER stored in DB or logs
+    inv.temporary_password = temp_password
+
+    store.add_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="invitation_prepared",
+        summary=f"Prepared manual invitation for {inv.email} as {inv.role.value} ({inv.department.value})",
+    )
+    return inv
+
+
 @router.post("/settings/invitations", response_model=InvitationItem, status_code=status.HTTP_201_CREATED)
+@router.post("/invitations", response_model=InvitationItem, status_code=status.HTTP_201_CREATED)
 def create_invitation(
     payload: CreateInvitationRequest,
     user: UserContext = Depends(get_current_user),
     store: SupabaseStore = Depends(get_supabase_store),
 ):
-    require_admin(user, "invite team members")
-    try:
-        inv = store.create_invitation(
-            hospital_id=user.hospital_id,
-            invited_by=user.user_id,
-            invited_by_name=user.name,
-            email=payload.email,
-            role=payload.role,
-            department=payload.department,
+    return _build_manual_invitation(payload, user, store)
+
+
+@router.get("/invitations/{invitation_id}", response_model=InvitationItem)
+def get_invitation_detail(
+    invitation_id: str,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    if not (user.role == Role.administrator or (user.role == Role.ward_coordinator and user.can_invite_operational_staff)):
+        require_admin(user, "view invitation details")
+    row = store.get_invitation_row(user.hospital_id, invitation_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Invitation not found.")
+    inv = store._invitation_to_model(row)
+    inv.portal_url = get_portal_login_url(inv.role.value)
+    inv.temporary_password = None  # Never expose stored/historical password!
+    template = row.get("last_email_template")
+    if template:
+        inv.email_body = substitute_placeholders(
+            template,
+            login_id=inv.email,
+            portal_url=inv.portal_url,
+            activation_url="[Activation token hidden — use Rotate Credentials for a fresh link]",
+            temporary_password=None,
+            is_new_account=not inv.existing_account,
         )
+    return inv
+
+
+@router.post("/invitations/{invitation_id}/prepare-email")
+def prepare_invitation_email(
+    invitation_id: str,
+    payload: PrepareInvitationEmailRequest,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    if not (user.role == Role.administrator or (user.role == Role.ward_coordinator and user.can_invite_operational_staff)):
+        require_admin(user, "regenerate invitation email")
+    row = store.get_invitation_row(user.hospital_id, invitation_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Invitation not found.")
+    ward_name = _resolve_ward_name(store, user.hospital_id, row.get("assigned_ward_id"))
+    composed = compose_invitation_email(
+        full_name=row.get("full_name") or row["email"],
+        login_id=row["email"],
+        hospital_name=user.hospital_name,
+        role_value=row["role"],
+        department=row["department"],
+        ward_name=ward_name,
+        inviter_name=user.name,
+        expires_at=row.get("expires_at"),
+        raw_token="",
+        temporary_password=None,
+        is_new_account=not bool(row.get("existing_account", False)),
+        invitation_notes=payload.invitation_notes or row.get("invitation_notes"),
+    )
+    store.save_invitation_email_template(
+        user.hospital_id,
+        invitation_id,
+        subject=composed["subject"],
+        body_template=composed["body_template"],
+        generated_by=composed["generated_by"],
+    )
+    return {
+        "email_subject": composed["subject"],
+        "email_body": composed["email_body"],
+        "email_generated_by": composed["generated_by"],
+        "email_ai_error": composed["ai_error"],
+        "portal_url": composed["portal_url"],
+    }
+
+
+@router.post("/invitations/{invitation_id}/mark-manually-sent", response_model=InvitationItem)
+def mark_invitation_manually_sent(
+    invitation_id: str,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    if not (user.role == Role.administrator or (user.role == Role.ward_coordinator and user.can_invite_operational_staff)):
+        require_admin(user, "update invitation status")
+    try:
+        inv = store.mark_invitation_manually_sent(user.hospital_id, invitation_id, user.user_id)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     store.add_audit(
@@ -1866,10 +2077,112 @@ def create_invitation(
         actor_id=user.user_id,
         actor_name=user.name,
         actor_role=user.role.value,
-        event_type="invitation_sent",
-        summary=f"Invited {inv.email} as {inv.role.value} ({inv.department.value})",
+        event_type="invitation_manually_marked_sent",
+        summary=f"Administrator marked invitation for {inv.email} as manually sent",
     )
     return inv
+
+
+@router.post("/invitations/{invitation_id}/rotate-credentials", response_model=InvitationItem)
+def rotate_invitation_credentials(
+    invitation_id: str,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    require_admin(user, "rotate invitation credentials")
+    row = store.get_invitation_row(user.hospital_id, invitation_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Invitation not found.")
+    try:
+        inv = store.resend_invitation(user.hospital_id, invitation_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+    temp_pw: Optional[str] = None
+    existing_account = bool(row.get("existing_account", False))
+    if not existing_account and row.get("provisioned_user_id") and getattr(store, "sb", None) is not None:
+        temp_pw = rotate_staff_temp_password(store.sb, str(row["provisioned_user_id"]))
+
+    ward_name = _resolve_ward_name(store, user.hospital_id, row.get("assigned_ward_id"))
+    composed = compose_invitation_email(
+        full_name=row.get("full_name") or inv.email,
+        login_id=inv.email,
+        hospital_name=user.hospital_name,
+        role_value=inv.role.value,
+        department=inv.department.value,
+        ward_name=ward_name,
+        inviter_name=user.name,
+        expires_at=inv.expires_at,
+        raw_token=inv.token,
+        temporary_password=temp_pw,
+        is_new_account=not existing_account,
+        invitation_notes=row.get("invitation_notes"),
+    )
+    store.save_invitation_email_template(
+        user.hospital_id,
+        inv.id,
+        subject=composed["subject"],
+        body_template=composed["body_template"],
+        generated_by=composed["generated_by"],
+    )
+    inv.portal_url = composed["portal_url"]
+    inv.activation_url = composed["activation_url"]
+    inv.email_subject = composed["subject"]
+    inv.email_body = composed["email_body"]
+    inv.email_generated_by = composed["generated_by"]
+    inv.email_ai_error = composed["ai_error"]
+    inv.temporary_password = temp_pw
+
+    store.add_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="invitation_credentials_rotated",
+        summary=f"Rotated invitation token and initial credentials for {inv.email}",
+    )
+    return inv
+
+
+@router.post("/invitations/{token}/activate-email")
+def activate_invitation_email(
+    token: str,
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    try:
+        return store.activate_provisioned_invitation(token)
+    except ValueError as exc:
+        msg = str(exc).lower()
+        code = 410 if ("expired" in msg or "revoked" in msg) else 409 if "already" in msg else 404
+        raise HTTPException(status_code=code, detail=str(exc))
+
+
+@router.post("/account/change-initial-password")
+def change_initial_password(
+    payload: ChangeInitialPasswordRequest,
+    identity: AuthIdentity = Depends(get_authenticated_identity),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    if identity.is_demo:
+        raise HTTPException(status_code=403, detail="Password change is disabled in Judge Demo sessions.")
+    try:
+        validate_new_password(payload.new_password, payload.confirm_password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if getattr(store, "sb", None) is not None:
+        update_staff_password(store.sb, identity.user_id, payload.new_password)
+    if identity.hospital_id and hasattr(store, "clear_must_change_password"):
+        store.clear_must_change_password(identity.hospital_id, identity.user_id)
+    if identity.hospital_id:
+        store.add_audit(
+            hospital_id=identity.hospital_id,
+            actor_id=identity.user_id,
+            actor_name=identity.name,
+            actor_role=identity.role.value if identity.role else "staff",
+            event_type="initial_password_changed",
+            summary=f"{identity.email} completed mandatory first-login password change",
+        )
+    return {"status": "password_updated", "role": identity.role.value if identity.role else None}
 
 
 @router.post("/settings/invitations/{invitation_id}/resend", response_model=InvitationItem)

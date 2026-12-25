@@ -14,7 +14,29 @@ export const ROLE_META: Record<Role, { label: string; department: string }> = {
   pharmacy: { label: "Pharmacy", department: "Pharmacy" },
   billing: { label: "Billing", department: "Billing" },
   clinician: { label: "Clinician", department: "Clinician" },
+  patient: { label: "Patient", department: "Patient" },
 };
+
+export function getPortalHome(role?: Role | string | null): string {
+  switch (role) {
+    case "administrator":
+      return "/admin/dashboard";
+    case "ward_coordinator":
+      return "/ward-coordinator/dashboard";
+    case "nurse":
+      return "/nurse/dashboard";
+    case "clinician":
+      return "/clinician/dashboard";
+    case "pharmacy":
+      return "/pharmacy/dashboard";
+    case "billing":
+      return "/billing/dashboard";
+    case "patient":
+      return "/patient/dashboard";
+    default:
+      return "/app/dashboard";
+  }
+}
 
 interface AuthIdentityResponse {
   user_id: string;
@@ -30,6 +52,10 @@ interface AuthIdentityResponse {
   role: Role | null;
   department: UserContext["department"] | null;
   designation?: string;
+  can_invite_operational_staff?: boolean;
+  assigned_ward_id?: string | null;
+  linked_patient_id?: string | null;
+  must_change_password?: boolean;
 }
 
 interface ToastItem {
@@ -106,6 +132,7 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
       setDemoExpiresAt(me.demo_expires_at || null);
       if (!me.onboarded || !me.hospital_id || !me.role || !me.department) {
         setUser(null);
+        // Allow unlinked Google-authenticated patients to stay on /patient/* to enter UHID + code
         if (pathname.startsWith("/app")) {
           router.replace("/onboarding");
         }
@@ -118,7 +145,19 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
           department: me.department,
           hospital_id: me.hospital_id,
           hospital_name: me.hospital_name || "Hospital Workspace",
+          designation: me.designation,
+          can_invite_operational_staff: Boolean(me.can_invite_operational_staff),
+          assigned_ward_id: me.assigned_ward_id,
+          linked_patient_id: me.linked_patient_id,
+          must_change_password: Boolean(me.must_change_password),
         });
+        const isAllowedWhilePwReset =
+          pathname === "/account/first-login-password" ||
+          pathname === "/login" ||
+          pathname.endsWith("/login");
+        if (me.must_change_password && !me.is_demo && !isAllowedWhilePwReset) {
+          router.replace("/account/first-login-password");
+        }
       }
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
