@@ -6,6 +6,7 @@ import { Copy, Plus } from "lucide-react";
 import { apiFetch } from "@/lib/api/client";
 import { ROLE_META, useRole } from "@/components/providers/role-provider";
 import { ManualInvitationComposer } from "@/components/invitations/manual-invitation-composer";
+import { GmailIntegrationPanel } from "@/components/invitations/gmail-integration-panel";
 import { HmsBadge, HmsCard, HmsError, HmsKpiGrid, HmsPageHeader, HmsProfileView } from "@/components/hms/hms-ui";
 import type {
   HmsAdmission,
@@ -397,9 +398,10 @@ export function AdminView({ section }: { section: string }) {
       );
     }
     return (
-      <div>
-        <HmsPageHeader title="Staff Invitations" subtitle="Provision real Supabase Auth accounts and compose invitation emails via Gemini to send manually from Gmail." onRefresh={() => void loadData()} loading={loading} />
+      <div className="space-y-5">
+        <HmsPageHeader title="Staff Invitations" subtitle="Provision real Supabase Auth accounts and send secure activation-link emails automatically through Gmail API." onRefresh={() => void loadData()} loading={loading} />
         <HmsError message={error} />
+        <GmailIntegrationPanel returnTo="/admin/invitations" />
         <HmsCard title="Create Staff Invitation" className="mb-6 p-5">
           <form onSubmit={handleInvite} className="grid gap-3 sm:grid-cols-5">
             <input required value={invName} onChange={(e) => setInvName(e.target.value)} placeholder="Full name" className="rounded-xl border border-[#E3ECE9] px-3 py-2 text-sm" />
@@ -418,7 +420,7 @@ export function AdminView({ section }: { section: string }) {
               <option value="Pharmacy">Pharmacy</option>
               <option value="Billing">Billing</option>
             </select>
-            <button type="submit" className="rounded-xl bg-[#147D78] text-white px-4 py-2 text-sm font-semibold">Create Staff Invitation</button>
+            <button type="submit" className="rounded-xl bg-[#147D78] text-white px-4 py-2 text-sm font-semibold">Create & Send</button>
           </form>
         </HmsCard>
         <HmsCard title={`Invitations (${invitations.length})`}>

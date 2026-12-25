@@ -293,7 +293,14 @@ class InvitationItem(BaseModel):
     email_ai_error: Optional[str] = None
     email_ai_error_code: Optional[str] = None
     email_ai_request_id: Optional[str] = None
-    # One-time ephemeral display only on creation / credential rotation; NEVER stored in DB or returned in list/get.
+    email_html_body: Optional[str] = None
+    last_gmail_message_id: Optional[str] = None
+    last_send_status: Optional[str] = None
+    last_send_error: Optional[str] = None
+    sent_at: Optional[str] = None
+    sender_email: Optional[str] = None
+    send_attempt_count: int = 0
+    # Legacy ephemeral field kept optional for backward compatibility; no longer emitted in normal activation-link flow.
     temporary_password: Optional[str] = None
 
 
@@ -366,6 +373,17 @@ class CreateInvitationRequest(BaseModel):
     assigned_ward_id: Optional[str] = None
     employee_code: Optional[str] = Field(default=None, max_length=60)
     invitation_notes: Optional[str] = Field(default=None, max_length=500)
+    auto_send: bool = True
+    idempotency_key: Optional[str] = Field(default=None, max_length=120)
+
+
+class SendInvitationEmailRequest(BaseModel):
+    idempotency_key: Optional[str] = Field(default=None, max_length=120)
+
+
+class CompleteInvitationActivationRequest(BaseModel):
+    new_password: str = Field(min_length=8, max_length=128)
+    confirm_password: str = Field(min_length=8, max_length=128)
 
 
 class PrepareInvitationEmailRequest(BaseModel):
@@ -377,9 +395,18 @@ class ChangeInitialPasswordRequest(BaseModel):
     confirm_password: str = Field(min_length=8, max_length=128)
 
 
+class FactoryResetPreviewRequest(BaseModel):
+    mode: str = Field(default="clear_demo_seed", pattern="^(clear_demo_seed|full_dev_workspace_reset)$")
+
+
 class FactoryResetExecuteRequest(BaseModel):
+    mode: str = Field(default="clear_demo_seed", pattern="^(clear_demo_seed|full_dev_workspace_reset)$")
     confirmation_phrase: str
     confirm_acknowledged: bool = False
+    confirm_dev_project: bool = False
+    confirm_records_deletion: bool = False
+    preview_hash: Optional[str] = None
+    preview_expires_at: Optional[str] = None
     include_test_auth_users: bool = False
 
 

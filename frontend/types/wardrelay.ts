@@ -242,15 +242,64 @@ export interface InvitationItem {
   employee_code?: string | null;
   invitation_notes?: string | null;
   existing_account?: boolean;
-  delivery_status?: "prepared" | "ready_for_manual_send" | "manually_marked_sent" | "accepted" | "expired" | "revoked";
+  delivery_status?:
+    | "prepared"
+    | "ready_for_manual_send"
+    | "manually_marked_sent"
+    | "sent_via_gmail"
+    | "send_failed"
+    | "accepted"
+    | "expired"
+    | "revoked";
   manually_sent_at?: string | null;
   portal_url?: string | null;
   activation_url?: string | null;
   email_subject?: string | null;
   email_body?: string | null;
+  email_html_body?: string | null;
   email_generated_by?: string | null;
   email_ai_error?: string | null;
   email_ai_error_code?: string | null;
   email_ai_request_id?: string | null;
+  last_gmail_message_id?: string | null;
+  last_send_status?: "PENDING" | "SENT" | "FAILED" | "NOT_CONFIGURED" | "REAUTH_REQUIRED" | null;
+  last_send_error?: string | null;
+  sent_at?: string | null;
+  sender_email?: string | null;
+  send_attempt_count?: number;
   temporary_password?: string | null;
+}
+
+export interface GmailStatus {
+  provider: "gmail";
+  connected: boolean;
+  status: "connected" | "disconnected" | "reauth_required" | "error";
+  sender_email: string | null;
+  auto_send_invitations: boolean;
+  granted_scopes: string;
+  connected_at: string | null;
+  last_used_at: string | null;
+  last_error_code: string | null;
+  oauth_configured: boolean;
+  redirect_uri: string;
+}
+
+export interface EmailActivityItem {
+  id: string;
+  invitation_id: string | null;
+  kind: "staff_invitation" | "test_email";
+  recipient_email: string;
+  recipient_role: string | null;
+  recipient_department: string | null;
+  created_by_name: string | null;
+  sender_email: string | null;
+  subject: string;
+  status: "PENDING" | "SENT" | "FAILED" | "NOT_CONFIGURED" | "REAUTH_REQUIRED";
+  attempt_count: number;
+  gmail_message_id: string | null;
+  last_error_code: string | null;
+  last_error_message: string | null;
+  sent_at: string | null;
+  created_at: string;
+  updated_at: string;
 }

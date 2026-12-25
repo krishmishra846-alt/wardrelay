@@ -73,7 +73,18 @@ from app.services.demo_seeder import (
     seed_demo_workspace,
 )
 from app.core.hms_permissions import require_can_invite_role
-from app.models.schemas import ChangeInitialPasswordRequest, PrepareInvitationEmailRequest
+from app.models.schemas import (
+    ChangeInitialPasswordRequest,
+    CompleteInvitationActivationRequest,
+    PrepareInvitationEmailRequest,
+    SendInvitationEmailRequest,
+)
+from app.services.gmail_service import (
+    STATUS_NOT_CONFIGURED,
+    STATUS_SENT,
+    get_public_gmail_status,
+    send_hospital_email,
+)
 from app.services.invitation_composer import compose_invitation_email, get_activation_url, get_portal_login_url, substitute_placeholders
 from app.services.staff_provisioning import (
     provision_staff_auth_account,
@@ -1867,6 +1878,136 @@ def _resolve_ward_name(store: SupabaseStore, hospital_id: str, ward_id: Optional
         return None
 
 
+def _resolve_hospital_contact_email(store: SupabaseStore, hospital_id: str) -> Optional[str]:
+    if getattr(store, "sb", None) is None:
+        return None
+    try:
+        res = store.sb.table("hospitals").select("contact_email").eq("id", hospital_id).limit(1).execute()
+        val = (res.data[0].get("contact_email") if res.data else None) or ""
+        return val.strip() or None
+    except Exception:
+        return None
+
+
+def _dispatch_invitation_email(
+    *,
+    store: SupabaseStore,
+    user: UserContext,
+    inv: InvitationItem,
+    composed: dict,
+    idempotency_key: str,
+    is_resend: bool = False,
+) -> dict:
+    """Idempotently attempt to send an invitation email through the hospital's authorized Gmail connection."""
+    sb = getattr(store, "sb", None)
+    if sb is None:
+        return {
+            "status": STATUS_NOT_CONFIGURED,
+            "sender_email": None,
+            "gmail_message_id": None,
+            "error_code": STATUS_NOT_CONFIGURED,
+            "error_message": "Gmail is not connected. Connect an authorised account to send invitations automatically.",
+        }
+
+    gmail_state = get_public_gmail_status(sb, user.hospital_id)
+    if not gmail_state.get("connected"):
+        err_msg = "Gmail is not connected. Connect an authorised account to send invitations automatically."
+        if hasattr(store, "update_invitation_send_state"):
+            store.update_invitation_send_state(
+                user.hospital_id,
+                inv.id,
+                status=STATUS_NOT_CONFIGURED,
+                sender_email=gmail_state.get("sender_email"),
+                error_message=err_msg,
+                increment_attempt=False,
+            )
+        return {
+            "status": STATUS_NOT_CONFIGURED,
+            "sender_email": gmail_state.get("sender_email"),
+            "gmail_message_id": None,
+            "error_code": STATUS_NOT_CONFIGURED,
+            "error_message": err_msg,
+        }
+
+    outbox_row = None
+    if hasattr(store, "create_or_get_outbox_entry"):
+        outbox_row, created = store.create_or_get_outbox_entry(
+            hospital_id=user.hospital_id,
+            invitation_id=inv.id,
+            idempotency_key=idempotency_key,
+            kind="staff_invitation",
+            recipient_email=inv.email,
+            recipient_role=inv.role.value,
+            recipient_department=inv.department.value,
+            created_by=user.user_id,
+            created_by_name=user.name,
+            sender_email=gmail_state.get("sender_email"),
+            subject=composed["subject"],
+        )
+        if not created and outbox_row.get("status") in (STATUS_SENT, "PENDING"):
+            return {
+                "status": outbox_row.get("status"),
+                "sender_email": outbox_row.get("sender_email"),
+                "gmail_message_id": outbox_row.get("gmail_message_id"),
+                "error_code": None,
+                "error_message": None,
+                "deduplicated": True,
+            }
+
+    store.add_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="invitation_email_resent" if is_resend else "invitation_email_attempted",
+        summary=f"Attempting Gmail send for {inv.email} ({inv.role.value}) from {gmail_state.get('sender_email')}",
+    )
+
+    send_res = send_hospital_email(
+        sb,
+        hospital_id=user.hospital_id,
+        recipient_email=inv.email,
+        subject=composed["subject"],
+        text_body=composed["email_body"],
+        html_body=composed.get("html_body"),
+    )
+
+    if outbox_row and hasattr(store, "update_outbox_entry"):
+        store.update_outbox_entry(
+            outbox_row["id"],
+            status=send_res["status"],
+            sender_email=send_res.get("sender_email"),
+            gmail_message_id=send_res.get("gmail_message_id"),
+            error_code=send_res.get("error_code"),
+            error_message=send_res.get("error_message"),
+        )
+
+    if hasattr(store, "update_invitation_send_state"):
+        store.update_invitation_send_state(
+            user.hospital_id,
+            inv.id,
+            status=send_res["status"],
+            sender_email=send_res.get("sender_email"),
+            gmail_message_id=send_res.get("gmail_message_id"),
+            error_message=send_res.get("error_message"),
+            increment_attempt=True,
+        )
+
+    store.add_audit(
+        hospital_id=user.hospital_id,
+        actor_id=user.user_id,
+        actor_name=user.name,
+        actor_role=user.role.value,
+        event_type="invitation_email_sent" if send_res["status"] == STATUS_SENT else "invitation_email_failed",
+        summary=(
+            f"Gmail accepted invitation email for {inv.email} (msg_id={send_res.get('gmail_message_id')})"
+            if send_res["status"] == STATUS_SENT
+            else f"Invitation email send {send_res['status']} for {inv.email}: {send_res.get('error_code') or 'error'}"
+        ),
+    )
+    return send_res
+
+
 def _build_manual_invitation(
     payload: CreateInvitationRequest,
     user: UserContext,
@@ -1879,11 +2020,10 @@ def _build_manual_invitation(
         raise HTTPException(status_code=400, detail="Assigned ward was not found in this hospital workspace.")
 
     provisioned_user_id: Optional[str] = None
-    temp_password: Optional[str] = None
     existing_account = False
 
     if getattr(store, "sb", None) is not None:
-        provisioned_user_id, temp_password, existing_account = provision_staff_auth_account(
+        provisioned_user_id, _internal_pw, existing_account = provision_staff_auth_account(
             store.sb,
             email=payload.email,
             full_name=payload.full_name,
@@ -1928,9 +2068,10 @@ def _build_manual_invitation(
             department=inv.department,
             assigned_ward_id=payload.assigned_ward_id,
             employee_code=payload.employee_code,
-            must_change_password=True,
+            must_change_password=False,
         )
 
+    hospital_contact = _resolve_hospital_contact_email(store, user.hospital_id)
     composed = compose_invitation_email(
         full_name=payload.full_name.strip() or inv.email,
         login_id=inv.email,
@@ -1941,9 +2082,9 @@ def _build_manual_invitation(
         inviter_name=user.name,
         expires_at=inv.expires_at,
         raw_token=inv.token,
-        temporary_password=temp_password,
         is_new_account=not existing_account,
         invitation_notes=payload.invitation_notes,
+        hospital_contact_email=hospital_contact,
         request_id=request_id,
     )
 
@@ -1961,26 +2102,52 @@ def _build_manual_invitation(
     inv.invitation_notes = payload.invitation_notes
     inv.assigned_ward_id = payload.assigned_ward_id
     inv.existing_account = existing_account
-    inv.delivery_status = "ready_for_manual_send"
+    inv.delivery_status = "prepared"
     inv.portal_url = composed["portal_url"]
     inv.activation_url = composed["activation_url"]
     inv.email_subject = composed["subject"]
     inv.email_body = composed["email_body"]
+    inv.email_html_body = composed.get("html_body")
     inv.email_generated_by = composed["generated_by"]
     inv.email_ai_error = composed["ai_error"]
     inv.email_ai_error_code = composed["ai_error_code"]
     inv.email_ai_request_id = composed["ai_request_id"]
-    # One-time ephemeral return only; NEVER stored in DB or logs
-    inv.temporary_password = temp_password
+    # NEVER return plaintext passwords in activation-link invitation responses
+    inv.temporary_password = None
 
     store.add_audit(
         hospital_id=user.hospital_id,
         actor_id=user.user_id,
         actor_name=user.name,
         actor_role=user.role.value,
-        event_type="invitation_prepared",
-        summary=f"Prepared manual invitation for {inv.email} as {inv.role.value} ({inv.department.value})",
+        event_type="invitation_created",
+        summary=f"Created staff invitation for {inv.email} as {inv.role.value} ({inv.department.value})",
     )
+
+    if payload.auto_send:
+        idem_key = (payload.idempotency_key or "").strip() or f"inv-create-{inv.id}"
+        send_res = _dispatch_invitation_email(
+            store=store,
+            user=user,
+            inv=inv,
+            composed=composed,
+            idempotency_key=idem_key,
+            is_resend=False,
+        )
+        inv.last_send_status = send_res["status"]
+        inv.last_gmail_message_id = send_res.get("gmail_message_id")
+        inv.last_send_error = None if send_res["status"] == STATUS_SENT else send_res.get("error_message")
+        inv.sender_email = send_res.get("sender_email")
+        if send_res["status"] == STATUS_SENT:
+            inv.delivery_status = "sent_via_gmail"
+            inv.sent_at = utc_now_iso()
+            inv.send_attempt_count = 1
+        elif send_res["status"] in ("FAILED", "REAUTH_REQUIRED"):
+            inv.delivery_status = "send_failed"
+            inv.send_attempt_count = 1
+        else:
+            inv.delivery_status = "prepared"
+
     return inv
 
 
@@ -1998,6 +2165,117 @@ def create_invitation(
         store,
         request_id=getattr(request.state, "request_id", None),
     )
+
+
+@router.get("/invitations/email-activity")
+def get_invitation_email_activity(
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    if not (user.role == Role.administrator or (user.role == Role.ward_coordinator and user.can_invite_operational_staff)):
+        require_admin(user, "view invitation email activity")
+    if hasattr(store, "list_email_activity"):
+        return store.list_email_activity(user.hospital_id)
+    return []
+
+
+@router.post("/invitations/{invitation_id}/send-email")
+def send_or_retry_invitation_email(
+    invitation_id: str,
+    payload: SendInvitationEmailRequest,
+    request: Request,
+    user: UserContext = Depends(get_current_user),
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    """Idempotently send or retry an invitation email via Gmail without creating a duplicate Auth account."""
+    if not (user.role == Role.administrator or (user.role == Role.ward_coordinator and user.can_invite_operational_staff)):
+        require_admin(user, "send invitation emails")
+    row = store.get_invitation_row(user.hospital_id, invitation_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Invitation not found.")
+    model = store._invitation_to_model(row)
+    if model.status in ("accepted", "revoked"):
+        raise HTTPException(status_code=409, detail=f"Cannot send an email for a {model.status} invitation.")
+
+    # Refresh single-use activation link safely without modifying or duplicating the Auth user
+    try:
+        inv = store.resend_invitation(user.hospital_id, invitation_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+    ward_name = _resolve_ward_name(store, user.hospital_id, row.get("assigned_ward_id"))
+    hospital_contact = _resolve_hospital_contact_email(store, user.hospital_id)
+    existing_account = bool(row.get("existing_account", False))
+    composed = compose_invitation_email(
+        full_name=row.get("full_name") or inv.email,
+        login_id=inv.email,
+        hospital_name=user.hospital_name,
+        role_value=inv.role.value,
+        department=inv.department.value,
+        ward_name=ward_name,
+        inviter_name=user.name,
+        expires_at=inv.expires_at,
+        raw_token=inv.token,
+        is_new_account=not existing_account,
+        invitation_notes=row.get("invitation_notes"),
+        hospital_contact_email=hospital_contact,
+        request_id=getattr(request.state, "request_id", None),
+    )
+    if hasattr(store, "save_invitation_email_template"):
+        store.save_invitation_email_template(
+            user.hospital_id,
+            inv.id,
+            subject=composed["subject"],
+            body_template=composed["body_template"],
+            generated_by=composed["generated_by"],
+        )
+
+    idem_key = (payload.idempotency_key or "").strip() or f"inv-retry-{inv.id}-{secrets.token_hex(6)}"
+    send_res = _dispatch_invitation_email(
+        store=store,
+        user=user,
+        inv=inv,
+        composed=composed,
+        idempotency_key=idem_key,
+        is_resend=int(row.get("send_attempt_count") or 0) > 0,
+    )
+    return {
+        "invitation_id": inv.id,
+        "recipient_email": inv.email,
+        **send_res,
+        "sent_at": utc_now_iso() if send_res["status"] == STATUS_SENT else None,
+        "email_ai_error_code": composed["ai_error_code"],
+        "email_ai_request_id": composed["ai_request_id"],
+    }
+
+
+@router.post("/invitations/{token}/complete-activation")
+def complete_invitation_activation(
+    token: str,
+    payload: CompleteInvitationActivationRequest,
+    store: SupabaseStore = Depends(get_supabase_store),
+):
+    """Public single-use activation endpoint allowing newly provisioned staff to set their own password."""
+    try:
+        return store.complete_provisioned_invitation(
+            token,
+            payload.new_password,
+            payload.confirm_password,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        msg = str(exc).lower()
+        code = (
+            410
+            if ("expired" in msg or "revoked" in msg)
+            else 409
+            if "already" in msg
+            else 400
+            if ("password" in msg or "match" in msg or "characters" in msg or "uppercase" in msg or "lowercase" in msg or "digit" in msg)
+            else 404
+        )
+        raise HTTPException(status_code=code, detail=str(exc))
 
 
 @router.get("/invitations/{invitation_id}", response_model=InvitationItem)

@@ -12,11 +12,13 @@ import {
   StatusChip,
 } from "@/components/ui/primitives";
 import { apiFetch } from "@/lib/api/client";
+import { GmailIntegrationPanel } from "@/components/invitations/gmail-integration-panel";
 import { ManualInvitationComposer } from "@/components/invitations/manual-invitation-composer";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 import type {
   ChecklistRule,
   DepartmentName,
+  GmailStatus,
   HospitalProfile,
   InvitationItem,
   Role,
@@ -38,14 +40,18 @@ export default function SettingsPage() {
   const [newDept, setNewDept] = useState<DepartmentName>("Nursing");
   const [confirmDeactivate, setConfirmDeactivate] = useState<ChecklistRule | null>(null);
 
-  // Invite form
+  // Invite form & Gmail integration
   const [inviteFullName, setInviteFullName] = useState("");
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<Role>("nurse");
   const [inviteDept, setInviteDept] = useState<DepartmentName>("Nursing");
   const [inviteEmpCode, setInviteEmpCode] = useState("");
   const [inviteNotes, setInviteNotes] = useState("");
+  const [inviteAutoSend, setInviteAutoSend] = useState(true);
   const [inviteSubmitting, setInviteSubmitting] = useState(false);
+  const [inviteResult, setInviteResult] = useState<InvitationItem | null>(null);
+  const [gmailStatus, setGmailStatus] = useState<GmailStatus | null>(null);
+  const [activityRefresh, setActivityRefresh] = useState(0);
   const [composerInvite, setComposerInvite] = useState<InvitationItem | null>(null);
   const [inviteTokens, setInviteTokens] = useState<Record<string, string>>({});
   const [selectedInvite, setSelectedInvite] = useState<InvitationItem | null>(null);
@@ -172,8 +178,7 @@ export default function SettingsPage() {
     }
   };
 
-  const handleInvite = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitInvitation = async (shouldAutoSend: boolean) => {
     if (!inviteFullName.trim() || !inviteEmail.includes("@")) {
       toast("Enter the staff member's full name and a valid work email address.", "error");
       return;
@@ -189,20 +194,71 @@ export default function SettingsPage() {
           department: inviteDept,
           employee_code: inviteEmpCode.trim() || null,
           invitation_notes: inviteNotes.trim() || null,
+          auto_send: shouldAutoSend,
         }),
       });
       if (created.token) {
         setInviteTokens((prev) => ({ ...prev, [created.id]: created.token }));
       }
-      setComposerInvite(created);
-      toast(`Invitation prepared for ${inviteEmail.trim()}. Copy and send manually.`, "success");
+      setInviteResult(created);
+      setActivityRefresh((n) => n + 1);
+      if (created.last_send_status === "SENT") {
+        toast(`Invitation created and accepted by Gmail for ${created.email}.`, "success");
+      } else if (shouldAutoSend) {
+        toast(created.last_send_error || "Invitation created — email was not sent.", "info");
+      } else {
+        toast(`Invitation created for ${created.email} without sending email.`, "success");
+      }
       setInviteFullName("");
       setInviteEmail("");
       setInviteEmpCode("");
       setInviteNotes("");
       load();
     } catch (err) {
-      toast(err instanceof Error ? err.message : "Could not prepare invitation", "error");
+      toast(err instanceof Error ? err.message : "Could not create invitation", "error");
+    } finally {
+      setInviteSubmitting(false);
+    }
+  };
+
+  const handleInvite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitInvitation(inviteAutoSend);
+  };
+
+  const handleRetrySend = async (inv: InvitationItem) => {
+    setInviteSubmitting(true);
+    try {
+      const res = await apiFetch<{
+        status: InvitationItem["last_send_status"];
+        sender_email?: string | null;
+        gmail_message_id?: string | null;
+        error_message?: string | null;
+        sent_at?: string | null;
+      }>(`/api/v1/invitations/${inv.id}/send-email`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      const updated: InvitationItem = {
+        ...inv,
+        last_send_status: res.status,
+        sender_email: res.sender_email ?? inv.sender_email,
+        last_gmail_message_id: res.gmail_message_id ?? inv.last_gmail_message_id,
+        last_send_error: res.status === "SENT" ? null : res.error_message,
+        sent_at: res.sent_at ?? inv.sent_at,
+        delivery_status: res.status === "SENT" ? "sent_via_gmail" : "send_failed",
+      };
+      setInviteResult(updated);
+      setActivityRefresh((n) => n + 1);
+      toast(
+        res.status === "SENT"
+          ? `Invitation email accepted by Gmail (ID: ${res.gmail_message_id}).`
+          : res.error_message || `Send status: ${res.status}`,
+        res.status === "SENT" ? "success" : "error"
+      );
+      load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Retry failed.", "error");
     } finally {
       setInviteSubmitting(false);
     }
@@ -482,15 +538,23 @@ export default function SettingsPage() {
             </Card>
           )}
           {canManageTeam && (
-            <Card className="p-5">
-              <h2 className="text-sm font-semibold text-[#192F36] mb-1 flex items-center gap-2">
-                <UserPlus className="h-4 w-4 text-[#147D78]" />
-                <span>Create staff invitation (Manual Email Composer)</span>
-              </h2>
-              <p className="text-xs text-[#718389] mb-3.5">
-                Provisions a real Supabase Auth account with a one-time temporary password and drafts a
-                professional email via Gemini for you to copy and send manually from your Gmail account.
-              </p>
+            <GmailIntegrationPanel
+              returnTo="/app/settings"
+              onStatusChange={setGmailStatus}
+              refreshTrigger={activityRefresh}
+            />
+          )}
+          {canManageTeam && (
+            <Card className="p-5 space-y-4">
+              <div>
+                <h2 className="text-sm font-semibold text-[#192F36] flex items-center gap-2">
+                  <UserPlus className="h-4 w-4 text-[#147D78]" />
+                  <span>Create Staff Invitation</span>
+                </h2>
+                <p className="text-xs text-[#718389] mt-0.5">
+                  Provisions a real Supabase Auth identity and emails a single-use activation link so the staff member sets their own password. No passwords are emailed.
+                </p>
+              </div>
               <form onSubmit={handleInvite} className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
                 <div>
                   <label className="block text-xs font-medium text-[#192F36] mb-1">Full name</label>
@@ -552,24 +616,95 @@ export default function SettingsPage() {
                     className="w-full rounded-xl border border-[#E3ECE9] px-3 py-2 text-sm"
                   />
                 </div>
-                <div className="sm:col-span-2">
+                <div>
                   <label className="block text-xs font-medium text-[#192F36] mb-1">Invitation notes (optional)</label>
                   <input
                     type="text"
                     value={inviteNotes}
                     onChange={(e) => setInviteNotes(e.target.value)}
-                    placeholder="Welcome context for the drafted email"
+                    placeholder="Welcome context for the email"
                     className="w-full rounded-xl border border-[#E3ECE9] px-3 py-2 text-sm"
                   />
                 </div>
-                <button
-                  type="submit"
-                  disabled={inviteSubmitting}
-                  className="min-h-[40px] rounded-xl bg-[#147D78] hover:bg-[#105F5B] px-4 text-sm font-semibold text-white disabled:opacity-60 sm:col-span-3 sm:justify-self-start"
-                >
-                  {inviteSubmitting ? "Provisioning & Drafting..." : "Create Staff Invitation"}
-                </button>
+                <label className="sm:col-span-3 inline-flex items-center gap-2 text-xs font-medium text-[#192F36] cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    checked={inviteAutoSend}
+                    onChange={(e) => setInviteAutoSend(e.target.checked)}
+                    className="rounded border-[#E3ECE9] text-[#147D78]"
+                  />
+                  <span>Automatically send invitation email after account creation</span>
+                </label>
+                <div className="sm:col-span-3 flex flex-wrap gap-2.5">
+                  <button
+                    type="submit"
+                    disabled={inviteSubmitting}
+                    className="min-h-[42px] rounded-xl bg-[#147D78] hover:bg-[#105F5B] px-5 text-sm font-semibold text-white disabled:opacity-60"
+                  >
+                    {inviteSubmitting
+                      ? "Creating & Sending..."
+                      : "Create Account & Send Invitation"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={inviteSubmitting}
+                    onClick={() => void submitInvitation(false)}
+                    className="min-h-[42px] rounded-xl border border-[#E3ECE9] bg-white hover:bg-[#F0F8F5] px-4 text-xs font-semibold text-[#192F36] disabled:opacity-60"
+                  >
+                    Create Without Sending
+                  </button>
+                </div>
               </form>
+
+              {inviteResult && (
+                <div
+                  className={`rounded-xl border p-4 text-xs space-y-2 ${
+                    inviteResult.last_send_status === "SENT"
+                      ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                      : "border-amber-200 bg-amber-50 text-amber-900"
+                  }`}
+                >
+                  <div className="font-semibold">
+                    {inviteResult.last_send_status === "SENT"
+                      ? "Invitation Created — Email Sent via Gmail"
+                      : "Invitation Created — Email Not Sent"}
+                  </div>
+                  <div className="grid gap-1 sm:grid-cols-2 text-[11px]">
+                    <span>Recipient: <strong>{inviteResult.email}</strong></span>
+                    {inviteResult.sender_email && (
+                      <span>Sending Account: <strong className="font-mono">{inviteResult.sender_email}</strong></span>
+                    )}
+                    {inviteResult.sent_at && (
+                      <span>Sent At: <strong>{new Date(inviteResult.sent_at).toLocaleString()}</strong></span>
+                    )}
+                    {inviteResult.last_gmail_message_id && (
+                      <span>Gmail Message ID: <strong className="font-mono">{inviteResult.last_gmail_message_id}</strong></span>
+                    )}
+                  </div>
+                  {inviteResult.last_send_error && (
+                    <p className="text-[11px]">Reason: {inviteResult.last_send_error}</p>
+                  )}
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    {inviteResult.last_send_status !== "SENT" && (
+                      <button
+                        type="button"
+                        disabled={inviteSubmitting || !gmailStatus?.connected}
+                        onClick={() => void handleRetrySend(inviteResult)}
+                        className="rounded-lg bg-[#147D78] text-white px-3 py-1.5 text-[11px] font-semibold disabled:opacity-50"
+                      >
+                        Retry Sending
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setComposerInvite(inviteResult)}
+                      className="rounded-lg border border-[#E3ECE9] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#192F36]"
+                    >
+                      Open Manual Email Composer (Fallback)
+                    </button>
+                  </div>
+                </div>
+              )}
             </Card>
           )}
 

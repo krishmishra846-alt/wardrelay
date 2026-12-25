@@ -6,8 +6,6 @@ import {
   ArrowLeft,
   CheckCircle2,
   Copy,
-  Eye,
-  EyeOff,
   KeyRound,
   RefreshCw,
   ShieldCheck,
@@ -34,11 +32,9 @@ export function ManualInvitationComposer({
   const [inv, setInv] = useState<InvitationItem>(invitation);
   const [subject, setSubject] = useState(invitation.email_subject || "");
   const [body, setBody] = useState(invitation.email_body || "");
-  const [showTempPw, setShowTempPw] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
 
   const isGemini = Boolean(inv.email_generated_by?.startsWith("gemini:"));
-  const tempPassword = inv.temporary_password || null;
   const fromEmail = suggestedFrom || user?.email || "your-email@hospital.org";
 
   const copyText = async (label: string, value: string) => {
@@ -115,25 +111,6 @@ export function ManualInvitationComposer({
     }
   };
 
-  const handleRotateCredentials = async () => {
-    setBusy("rotate");
-    try {
-      const res = await apiFetch<InvitationItem>(`/api/v1/invitations/${inv.id}/rotate-credentials`, {
-        method: "POST",
-      });
-      setInv(res);
-      setSubject(res.email_subject || "");
-      setBody(res.email_body || "");
-      setShowTempPw(false);
-      onUpdated(res);
-      toast("New temporary password and activation link generated. Old credentials invalidated.", "success");
-    } catch (err) {
-      toast(err instanceof Error ? err.message : "Could not rotate credentials.", "error");
-    } finally {
-      setBusy(null);
-    }
-  };
-
   const completeEmail = `To: ${inv.email}\nSubject: ${subject}\n\n${body}`;
 
   return (
@@ -153,9 +130,9 @@ export function ManualInvitationComposer({
             <span>Return to Invitations</span>
           </button>
           <div>
-            <h2 className="text-lg font-semibold text-[#192F36]">Manual Invitation Composer</h2>
+            <h2 className="text-lg font-semibold text-[#192F36]">Manual Email Composer (Fallback)</h2>
             <p className="text-xs text-[#718389]">
-              Copy and send through your own email client — no automatic email is sent by WardRelay.
+              Explicit fallback when Gmail sending is disconnected. WardRelay never includes plaintext passwords in invitation emails.
             </p>
           </div>
         </div>
@@ -310,42 +287,11 @@ export function ManualInvitationComposer({
               </div>
 
               {!inv.existing_account ? (
-                <div className="rounded-xl border border-[#CBE4DC] bg-[#E7F4F0]/60 p-3 space-y-2">
-                  <div className="text-[11px] font-semibold text-[#105F5B]">Temporary Password (one-time)</div>
-                  {tempPassword ? (
-                    <>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-xs font-bold text-[#192F36] select-all">
-                          {showTempPw ? tempPassword : "••••••••••••••••"}
-                        </span>
-                        <div className="flex items-center gap-1">
-                          <button type="button" onClick={() => setShowTempPw((v) => !v)} className="p-1 text-[#718389] hover:text-[#192F36]" aria-label="Toggle temporary password">
-                            {showTempPw ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                          </button>
-                          <button type="button" onClick={() => void copyText("Temporary password", tempPassword)} className="text-[11px] font-semibold text-[#105F5B] hover:underline">
-                            Copy
-                          </button>
-                        </div>
-                      </div>
-                      <p className="text-[10px] text-[#718389]">
-                        Not stored in WardRelay database. Disappears when you leave this page.
-                      </p>
-                    </>
-                  ) : (
-                    <div className="space-y-2">
-                      <p className="text-[11px] text-[#718389]">
-                        Previously displayed password cannot be retrieved from storage.
-                      </p>
-                      <button
-                        type="button"
-                        disabled={busy !== null}
-                        onClick={() => void handleRotateCredentials()}
-                        className="w-full rounded-lg bg-[#147D78] text-white py-1.5 text-[11px] font-semibold"
-                      >
-                        {busy === "rotate" ? "Rotating..." : "Rotate Credentials"}
-                      </button>
-                    </div>
-                  )}
+                <div className="rounded-xl border border-[#CBE4DC] bg-[#E7F4F0]/60 p-3 space-y-1.5">
+                  <div className="text-[11px] font-semibold text-[#105F5B]">Secure Activation Link Flow</div>
+                  <p className="text-[11px] text-[#718389]">
+                    No password is sent by email. The invited staff member opens their single-use activation link and sets their own personal password.
+                  </p>
                 </div>
               ) : (
                 <div className="rounded-xl border border-sky-200 bg-sky-50 p-3 text-[11px] text-sky-900">

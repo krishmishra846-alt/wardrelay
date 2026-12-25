@@ -187,15 +187,14 @@ def test_secret_safe_gemini_composer_never_receives_temp_password():
     assert real_pw not in sent_sys
     assert real_token not in sent_contents
 
-    # Final backend-substituted body DOES contain the actual Login ID, password, portal, and activation URL
+    # Final backend-substituted body contains actual Login ID, portal, and activation URL — NEVER plaintext passwords!
     assert "riya.nurse@citycare.org" in res["email_body"]
-    assert real_pw in res["email_body"]
+    assert real_pw not in res["email_body"]
     assert real_token in res["email_body"]
     assert "/nurse/login" in res["portal_url"]
     assert res["generated_by"].startswith("gemini:")
-    # Stored template NEVER contains the plaintext temp password
     assert real_pw not in res["body_template"]
-    assert "{{TEMP_PASSWORD}}" in res["body_template"]
+    assert "{{TEMP_PASSWORD}}" not in res["body_template"]
 
 
 def test_gemini_failure_falls_back_to_labeled_standard_template():
@@ -220,7 +219,7 @@ def test_gemini_failure_falls_back_to_labeled_standard_template():
     )
     assert res["generated_by"] == "standard_template_fallback"
     assert res["ai_error"] is not None
-    assert pw in res["email_body"]
+    assert pw not in res["email_body"]
     assert pw not in res["body_template"]
 
 
@@ -317,10 +316,10 @@ def test_factory_reset_guards_preview_backup_and_selective_deletion(monkeypatch)
     except PermissionError:
         pass
 
-    # 2. Development with matching ref allows preview & safe selective reset
+    # 2. Development with explicit matching ref allows preview & safe selective reset
     monkeypatch.setattr(settings, "app_env", "development")
     monkeypatch.setattr(settings, "allow_dev_factory_reset", True)
-    monkeypatch.setattr(settings, "allowed_dev_supabase_ref", settings.supabase_project_ref or "")
+    monkeypatch.setattr(settings, "allowed_dev_supabase_ref", settings.supabase_project_ref or "devref-test")
 
     prev_dev = build_factory_reset_preview(sb, "u-real-admin")
     assert prev_dev["allowed_for_reset"] is True
@@ -350,9 +349,9 @@ def test_factory_reset_guards_preview_backup_and_selective_deletion(monkeypatch)
     assert "judge1@demo.wardrelay" not in remaining_emails
     assert "qa@example.com" not in remaining_emails
 
-    # 3. Migration audit retains all 7 numbered migrations
+    # 3. Migration audit retains all 8 numbered migrations
     audit = get_migration_audit()
-    assert audit["total_migrations"] == 7
+    assert audit["total_migrations"] == 8
     assert audit["obsolete_files_found"] == 0
 
 
@@ -449,10 +448,10 @@ def test_gemini_fenced_json_and_invalid_responses(caplog):
     )
     assert ok_res["generated_by"].startswith("gemini:")
     assert ok_res["ai_error_code"] is None
-    # Missing placeholders were automatically appended
-    assert "{{TEMP_PASSWORD}}" in ok_res["body_template"]
+    # Missing activation placeholder was automatically appended; NO {{TEMP_PASSWORD}} allowed
+    assert "{{TEMP_PASSWORD}}" not in ok_res["body_template"]
     assert "{{ACTIVATION_URL}}" in ok_res["body_template"]
-    assert "TempPassword!123" in ok_res["email_body"]
+    assert "TempPassword!123" not in ok_res["email_body"]
 
     # Empty response -> GEMINI_RESPONSE_INVALID, 1 attempt (no retry), fallback used
     for bad_text in ["", "   ", "not json at all", json.dumps({"subject": "hi"})]:

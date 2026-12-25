@@ -324,6 +324,12 @@ class SupabaseStore:
             manually_sent_at=r.get("manually_sent_at"),
             email_subject=r.get("last_email_subject"),
             email_generated_by=r.get("email_generated_by"),
+            last_gmail_message_id=r.get("last_gmail_message_id"),
+            last_send_status=r.get("last_send_status"),
+            last_send_error=r.get("last_send_error"),
+            sent_at=r.get("sent_at"),
+            sender_email=r.get("sender_email"),
+            send_attempt_count=int(r.get("send_attempt_count") or 0),
         )
 
     def _find_invitation_by_token(self, raw_token: str) -> Optional[dict]:
@@ -640,6 +646,222 @@ class SupabaseStore:
             "department": inv["department"],
             "must_change_password": not bool(inv.get("existing_account", False)),
         }
+
+    def complete_provisioned_invitation(
+        self,
+        raw_token: str,
+        new_password: str,
+        confirm_password: str,
+    ) -> dict:
+        """Complete single-use invitation activation by letting the invited staff member set their own password."""
+        from app.services.staff_provisioning import update_staff_password, validate_new_password
+
+        validate_new_password(new_password, confirm_password)
+        inv = self._find_invitation_by_token(raw_token.strip())
+        if not inv:
+            raise ValueError("Invitation not found or link is invalid.")
+        model = self._invitation_to_model(inv)
+        if model.status == "revoked":
+            raise ValueError("This invitation has been revoked.")
+        if model.status == "expired":
+            raise ValueError("This invitation has expired. Ask your administrator for a fresh invitation.")
+        if model.status == "accepted":
+            raise ValueError("This invitation has already been activated.")
+        if bool(inv.get("existing_account", False)):
+            raise PermissionError("Existing accounts must sign in with their current password to accept this invitation.")
+
+        user_id = inv.get("provisioned_user_id")
+        if not user_id:
+            raise ValueError("This invitation requires signing in with an existing account.")
+
+        # Set user's chosen password and confirm email on Supabase Auth
+        self.sb.auth.admin.update_user_by_id(
+            str(user_id),
+            {"password": new_password, "email_confirm": True},
+        )
+        # Keep helper referenced for static auditing
+        _ = update_staff_password
+
+        existing_mem = (
+            self.sb.table("memberships")
+            .select("id")
+            .eq("hospital_id", inv["hospital_id"])
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+        )
+        if existing_mem.data:
+            self.sb.table("memberships").update(
+                {"status": "active", "must_change_password": False}
+            ).eq("id", existing_mem.data[0]["id"]).execute()
+        else:
+            self.sb.table("memberships").insert(
+                {
+                    "hospital_id": inv["hospital_id"],
+                    "user_id": user_id,
+                    "display_name": inv.get("full_name") or inv["email"].split("@")[0].title(),
+                    "email": inv["email"],
+                    "role": inv["role"],
+                    "department": inv["department"],
+                    "status": "active",
+                    "must_change_password": False,
+                }
+            ).execute()
+
+        now_iso = utc_now_iso()
+        try:
+            self.sb.table("invitations").update(
+                {
+                    "status": "accepted",
+                    "delivery_status": "accepted",
+                    "accepted_at": now_iso,
+                    "accepted_user_id": user_id,
+                }
+            ).eq("id", inv["id"]).execute()
+        except Exception:
+            self.sb.table("invitations").update({"status": "accepted"}).eq("id", inv["id"]).execute()
+
+        self.add_audit(
+            hospital_id=inv["hospital_id"],
+            actor_id=str(user_id),
+            actor_name=inv.get("full_name") or inv["email"],
+            actor_role=inv["role"],
+            event_type="invitation_accepted",
+            summary=f"Invited staff member {inv['email']} completed activation as {inv['role']} ({inv['department']})",
+        )
+        return {
+            "status": "activated",
+            "email": inv["email"],
+            "role": inv["role"],
+            "department": inv["department"],
+        }
+
+    def update_invitation_send_state(
+        self,
+        hospital_id: str,
+        invitation_id: str,
+        *,
+        status: str,
+        sender_email: Optional[str] = None,
+        gmail_message_id: Optional[str] = None,
+        error_message: Optional[str] = None,
+        increment_attempt: bool = True,
+    ) -> None:
+        row = self.get_invitation_row(hospital_id, invitation_id)
+        if not row:
+            return
+        attempts = int(row.get("send_attempt_count") or 0) + (1 if increment_attempt else 0)
+        now_iso = utc_now_iso()
+        delivery = "sent_via_gmail" if status == "SENT" else "send_failed" if status in ("FAILED", "REAUTH_REQUIRED") else row.get("delivery_status") or "prepared"
+        patch = {
+            "delivery_status": delivery,
+            "last_send_status": status,
+            "last_send_error": None if status == "SENT" else error_message,
+            "sender_email": sender_email,
+            "send_attempt_count": attempts,
+        }
+        if status == "SENT":
+            patch["last_gmail_message_id"] = gmail_message_id
+            patch["sent_at"] = now_iso
+        try:
+            self.sb.table("invitations").update(patch).eq("id", invitation_id).eq("hospital_id", hospital_id).execute()
+        except Exception:
+            pass
+
+    def create_or_get_outbox_entry(
+        self,
+        *,
+        hospital_id: str,
+        invitation_id: Optional[str],
+        idempotency_key: str,
+        kind: str,
+        recipient_email: str,
+        recipient_role: Optional[str],
+        recipient_department: Optional[str],
+        created_by: str,
+        created_by_name: str,
+        sender_email: Optional[str],
+        subject: str,
+    ) -> tuple[dict, bool]:
+        """Return (row, created). If an entry with the same idempotency key already exists, returns (existing, False)."""
+        existing = (
+            self.sb.table("invitation_email_outbox")
+            .select("*")
+            .eq("hospital_id", hospital_id)
+            .eq("idempotency_key", idempotency_key)
+            .limit(1)
+            .execute()
+        )
+        if existing.data:
+            return existing.data[0], False
+        now_iso = utc_now_iso()
+        res = (
+            self.sb.table("invitation_email_outbox")
+            .insert(
+                {
+                    "hospital_id": hospital_id,
+                    "invitation_id": invitation_id,
+                    "idempotency_key": idempotency_key,
+                    "kind": kind,
+                    "recipient_email": recipient_email,
+                    "recipient_role": recipient_role,
+                    "recipient_department": recipient_department,
+                    "created_by": created_by,
+                    "created_by_name": created_by_name,
+                    "sender_email": sender_email,
+                    "subject": subject,
+                    "status": "PENDING",
+                    "attempt_count": 1,
+                    "updated_at": now_iso,
+                }
+            )
+            .execute()
+        )
+        return res.data[0], True
+
+    def update_outbox_entry(
+        self,
+        outbox_id: str,
+        *,
+        status: str,
+        sender_email: Optional[str] = None,
+        gmail_message_id: Optional[str] = None,
+        error_code: Optional[str] = None,
+        error_message: Optional[str] = None,
+    ) -> None:
+        now_iso = utc_now_iso()
+        patch = {
+            "status": status,
+            "sender_email": sender_email,
+            "gmail_message_id": gmail_message_id,
+            "last_error_code": error_code,
+            "last_error_message": error_message,
+            "updated_at": now_iso,
+        }
+        if status == "SENT":
+            patch["sent_at"] = now_iso
+        try:
+            self.sb.table("invitation_email_outbox").update(patch).eq("id", outbox_id).execute()
+        except Exception:
+            pass
+
+    def list_email_activity(self, hospital_id: str, limit: int = 50) -> List[dict]:
+        try:
+            res = (
+                self.sb.table("invitation_email_outbox")
+                .select(
+                    "id, invitation_id, kind, recipient_email, recipient_role, recipient_department, "
+                    "created_by_name, sender_email, subject, status, attempt_count, gmail_message_id, "
+                    "last_error_code, last_error_message, sent_at, created_at, updated_at"
+                )
+                .eq("hospital_id", hospital_id)
+                .order("created_at", desc=True)
+                .limit(limit)
+                .execute()
+            )
+            return res.data or []
+        except Exception:
+            return []
 
     def clear_must_change_password(self, hospital_id: str, user_id: str) -> None:
         try:

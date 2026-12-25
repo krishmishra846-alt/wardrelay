@@ -55,6 +55,8 @@ function InviteAcceptContent() {
   const [accepting, setAccepting] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [switchModalOpen, setSwitchModalOpen] = useState(false);
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
 
   useEffect(() => {
     let active = true;
@@ -142,15 +144,30 @@ function InviteAcceptContent() {
     router.replace(`/login?email=${invitedEmail}&next=${nextUrl}&switch=1`);
   };
 
-  const handleActivateProvisioned = async () => {
+  const handleActivateProvisioned = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (newPassword !== confirmPassword) {
+      setActionError("Passwords do not match.");
+      return;
+    }
+    if (newPassword.length < 8) {
+      setActionError("Password must be at least 8 characters with uppercase, lowercase, and a number.");
+      return;
+    }
     setAccepting(true);
     setActionError(null);
     try {
-      const res = await apiFetch<{ email: string; role: Role; must_change_password: boolean }>(
-        `/api/v1/invitations/${encodeURIComponent(token)}/activate-email`,
-        { method: "POST" }
+      const res = await apiFetch<{ email: string; role: Role }>(
+        `/api/v1/invitations/${encodeURIComponent(token)}/complete-activation`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            new_password: newPassword,
+            confirm_password: confirmPassword,
+          }),
+        }
       );
-      toast("Email verified and account activated. Sign in with your temporary password.", "success");
+      toast("Account activated and password set. Sign in to your assigned portal.", "success");
       const portalLogin =
         res.role === "administrator"
           ? "/admin/login"
@@ -283,22 +300,45 @@ function InviteAcceptContent() {
               </div>
             )}
 
-            {/* Case B: No authenticated session */}
+            {/* Case B: No authenticated session — new staff set their own password */}
             {!sessionEmail && inspectData.is_provisioned && (
-              <div className="space-y-3">
+              <form onSubmit={handleActivateProvisioned} className="space-y-3.5">
                 <p className="text-xs text-[#718389]">
-                  Your staff account for <strong className="text-[#192F36]">{invitedEmail}</strong> has been provisioned. Click below to verify your email address and activate your workspace membership.
+                  Choose a strong personal password for <strong className="text-[#192F36]">{invitedEmail}</strong> to verify your email and activate your workspace membership.
                 </p>
+                <div>
+                  <label className="block text-xs font-medium text-[#192F36] mb-1">New Password</label>
+                  <input
+                    required
+                    type="password"
+                    minLength={8}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="At least 8 chars (A-Z, a-z, 0-9)"
+                    className="w-full rounded-xl border border-[#E3ECE9] px-3 py-2.5 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#192F36] mb-1">Confirm Password</label>
+                  <input
+                    required
+                    type="password"
+                    minLength={8}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Re-enter password"
+                    className="w-full rounded-xl border border-[#E3ECE9] px-3 py-2.5 text-sm"
+                  />
+                </div>
                 <button
-                  type="button"
+                  type="submit"
                   disabled={accepting}
-                  onClick={() => void handleActivateProvisioned()}
                   className="w-full inline-flex min-h-[46px] items-center justify-center gap-2 rounded-xl bg-[#147D78] px-5 py-3 text-sm font-semibold text-white hover:bg-[#105F5B] disabled:opacity-60"
                 >
                   <CheckCircle2 className="h-4 w-4" />
-                  <span>{accepting ? "Activating..." : "Verify Email & Activate Account"}</span>
+                  <span>{accepting ? "Activating..." : "Set Password & Activate Account"}</span>
                 </button>
-              </div>
+              </form>
             )}
 
             {!sessionEmail && !inspectData.is_provisioned && (
