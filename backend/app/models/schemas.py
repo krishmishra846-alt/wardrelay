@@ -324,6 +324,7 @@ class AuthIdentity(BaseModel):
     must_change_password: bool = False
     membership_status: Optional[str] = None
     pending_invitation_status: Optional[str] = None
+    is_bootstrap_setup_required: bool = False
 
 
 class UserContext(BaseModel):
@@ -341,6 +342,7 @@ class UserContext(BaseModel):
     must_change_password: bool = False
     membership_status: Optional[str] = None
     pending_invitation_status: Optional[str] = None
+    is_bootstrap_setup_required: bool = False
     is_demo: bool = False
     demo_session_id: Optional[str] = None
 
@@ -408,15 +410,23 @@ class ChangeInitialPasswordRequest(BaseModel):
 
 
 class FactoryResetPreviewRequest(BaseModel):
-    mode: str = Field(default="clear_demo_seed", pattern="^(clear_demo_seed|full_dev_workspace_reset)$")
+    mode: str = Field(
+        default="clear_demo_seed",
+        pattern="^(clear_demo_seed|full_dev_workspace_reset|complete_database_wipe)$",
+    )
 
 
 class FactoryResetExecuteRequest(BaseModel):
-    mode: str = Field(default="clear_demo_seed", pattern="^(clear_demo_seed|full_dev_workspace_reset)$")
+    mode: str = Field(
+        default="clear_demo_seed",
+        pattern="^(clear_demo_seed|full_dev_workspace_reset|complete_database_wipe)$",
+    )
     confirmation_phrase: str
     confirm_acknowledged: bool = False
     confirm_dev_project: bool = False
     confirm_records_deletion: bool = False
+    confirm_backup_verified: bool = False
+    confirm_remove_staff_and_config: bool = False
     preview_hash: Optional[str] = None
     preview_expires_at: Optional[str] = None
     include_test_auth_users: bool = False

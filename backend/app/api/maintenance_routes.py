@@ -52,6 +52,8 @@ def factory_reset_execute(
             mode=payload.mode,
             confirm_dev_project=payload.confirm_dev_project,
             confirm_records_deletion=payload.confirm_records_deletion,
+            confirm_backup_verified=payload.confirm_backup_verified,
+            confirm_remove_staff_and_config=payload.confirm_remove_staff_and_config,
             preview_hash=payload.preview_hash,
             preview_expires_at=payload.preview_expires_at,
         )
@@ -61,7 +63,7 @@ def factory_reset_execute(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     except RuntimeError as exc:
         msg = str(exc)
-        if msg.startswith("PREVIEW_STALE:"):
+        if msg.startswith(("PREVIEW_STALE:", "RESET_IN_PROGRESS:")):
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=msg)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=msg)
 

@@ -93,8 +93,13 @@ function StaffPortalLoginInner({
       membership_status?: string | null;
       pending_invitation_status?: string | null;
       must_change_password?: boolean;
+      is_bootstrap_setup_required?: boolean;
     }>("/api/v1/me");
     await refreshSession();
+    if (me.is_bootstrap_setup_required) {
+      router.push("/onboarding");
+      return;
+    }
     if (me.membership_status === "disabled") {
       setErrorMsg("Your staff account has been disabled. Contact your hospital administrator.");
       return;

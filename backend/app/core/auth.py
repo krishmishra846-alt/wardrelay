@@ -225,6 +225,19 @@ def get_authenticated_identity(
         except Exception:
             pass
 
+        # Detect fresh post-wipe bootstrap Administrator so they enter First-Run Setup Wizard immediately.
+        is_bootstrap_setup = False
+        try:
+            settings = get_settings()
+            boot_uid = settings.bootstrap_admin_user_id.strip()
+            boot_email = settings.bootstrap_admin_email.strip().lower()
+            if (boot_uid and sb_user.id == boot_uid) or (boot_email and email.lower() == boot_email):
+                real_hosps = sb.table("hospitals").select("id").eq("is_demo", False).limit(1).execute().data or []
+                if not real_hosps:
+                    is_bootstrap_setup = True
+        except Exception:
+            pass
+
         return AuthIdentity(
             user_id=sb_user.id,
             email=email,
@@ -233,6 +246,7 @@ def get_authenticated_identity(
             onboarded=False,
             is_demo=False,
             pending_invitation_status=pending_inv_status,
+            is_bootstrap_setup_required=is_bootstrap_setup,
         )
 
     # 2. Isolated Judge Demo session path (HttpOnly cookie or explicit header)
